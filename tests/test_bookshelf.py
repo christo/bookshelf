@@ -676,3 +676,22 @@ def test_places_sharing_a_rough_name_are_told_apart_by_coordinates(client, monke
         client.post(f"/api/photos/{photo_id}/location", json={"latitude": latitude, "longitude": 13.4,
                                                               "place_name": "Berlin bookshop", "place_type": "bookshop"})
     assert sorted(len(b["per_photo"]) for b in client.get("/api/books").json()) == [1, 2]
+
+
+def test_an_answer_is_one_choice_that_can_be_changed_or_cleared(client, photo):
+    book = photo["books"][0]
+    before = book["works"]
+    assert book["answer"] is None
+    best = before[0]["candidate"]
+    def listed():
+        return book["id"] in [b["book"]["id"] for b in client.get("/api/books").json()]
+    assert verdict(client, book, work_id=int(best))["answer"] == best
+    assert verdict(client, book, cannot_tell=True)["answer"] == belief.OTHER
+    assert verdict(client, book, kind="is_book", is_book="no")["answer"] == belief.NOT_A_BOOK and not listed()
+    again = verdict(client, book, work_id=int(best))
+    assert again["answer"] == best and again["is_book"] > 0.5  # naming it says it is a book after all
+    cleared = client.post(f"/api/sightings/{book['id']}/clear").json()
+    assert cleared["answer"] is None and cleared["works"] == before
+    kept = client.con.execute("SELECT COUNT(*) FROM evidence WHERE subject_id = ? AND subject_type = 'sighting' AND "
+                              "model_run_id IS NULL", (book["id"],)).fetchone()[0]
+    assert kept == 6  # nothing said is lost

@@ -229,10 +229,13 @@ def create_app(settings: dict, root: Path) -> FastAPI:
                     c["detail"] = " · ".join(filter(None, [c["detail"], "as read, not in the catalogue"]))
         return candidates
 
+    def not_a_book(sighting_id: int) -> bool:
+        return next((c["p"] for c in belief.current(con, sighting_id, "is_book") if c["candidate"] == belief.NO), 0) > 0.5
+
     def describe_sighting(sighting_id: int) -> dict:
         read = last_read(con, sighting_id)
         return {"id": sighting_id, "quad": outline_of(con, sighting_id),
-                "job": describe_job(book_jobs, sighting_id),
+                "job": describe_job(book_jobs, sighting_id), "answer": belief.answer(con, sighting_id),
                 "read": read[1] if read else None,
                 "is_book": next((c["p"] for c in belief.current(con, sighting_id, "is_book")
                                  if c["candidate"] == belief.YES), None),
@@ -306,7 +309,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
             about = describe_photo(photo, seen)
             site = sites.of(about["location"])
             for s in sightings_of(con, photo["id"]):
-                if next((c["p"] for c in belief.current(con, s, "is_book") if c["candidate"] == belief.NO), 0) > 0.5:
+                if not_a_book(s):
                     continue
                 group = seen.groups.get(s, {photo["id"]: s})
                 best_photo, best = seen.best_view(photo["id"], s)
@@ -469,6 +472,15 @@ def create_app(settings: dict, root: Path) -> FastAPI:
             raise HTTPException(httpx.codes.BAD_REQUEST, "Choose a title")
         add_evidence(con, sighting_id, v.kind, value, db.OPERATOR, polarity=v.polarity, raw_score=1.0,
                      method="by eye", suggestion_visible=int(v.suggestion_visible))
+        if v.kind == "work" and v.polarity > 0 and not_a_book(sighting_id):
+            add_evidence(con, sighting_id, "is_book", {"is_book": belief.YES}, db.OPERATOR, raw_score=1.0, method="by eye")
+        belief.revise(con, sighting_id)
+        return describe_sighting(sighting_id)
+
+    @app.post("/api/sightings/{sighting_id}/clear")
+    def clear_answer(sighting_id: int):
+        need("sighting", sighting_id)
+        add_evidence(con, sighting_id, belief.CLEARED, {}, db.OPERATOR, method="by eye")
         belief.revise(con, sighting_id)
         return describe_sighting(sighting_id)
 

@@ -1,5 +1,5 @@
 import { outlineEditor } from "./editor.js";
-const OTHER = "other", POLL_MS = 1500, NOTICE_MS = 5000, LOCATE_MS = 10000, SCALE = 1000;
+const OTHER = "other", NOT_A_BOOK = "not_a_book", POLL_MS = 1500, NOTICE_MS = 5000, LOCATE_MS = 10000, SCALE = 1000;
 const view = document.getElementById("view"), notice = document.getElementById("notice"), queueStrip = document.getElementById("queue");
 const pct = p => p == null ? "" : p > 0.99 ? ">99%" : p < 0.01 ? "<1%" : `${Math.round(p * 100)}%`;
 const LANES = { find: ["Outlining", "photo"], read: ["Reading", "book"], identify: ["Looking up", "book"] };
@@ -161,14 +161,15 @@ function placeQuestion(photos, places) {
     await render(); say(`Saved: ${place.name}`); }) }, place.name)));
 }
 function nextCard(photos, places) {
-  const unsure = photos.flatMap(p => p.books.filter(b => !(bookName(b).p >= config.sure)).map(b => [p.id, b.id]));
+  const unsure = photos.flatMap(p => p.books.filter(b => b.answer == null && !(bookName(b).p >= config.sure)).map(b => [p.id, b.id]));
   const busy = photos.some(p => p.job?.active);
   return el("section", { className: "next" }, el("h2", {}, "Next"), el("p", {}, advice(photos)), el("div", { className: "row" }, addButtons("Take next photo"),
     !busy && unsure.length ? el("button", { onclick: () => { location.hash = `#/photo/${unsure[0].join("/")}`; } }, `Check ${plural(unsure.length, "unsure book")}`) : null),
     placeQuestion(photos, places));
 }
 function bookName(book, busy) {
-  const best = book.better?.work ?? book.works[0], clearer = book.better ? `clearer in photo ${book.better.photo_id}` : "";
+  const better = book.answer ? null : book.better;  // what a person said about this book beats another photo of it
+  const best = better?.work ?? book.works[0], clearer = better ? `clearer in photo ${better.photo_id}` : "";
   if (best && best.candidate !== OTHER) return { title: best.title, detail: [best.detail, clearer].filter(Boolean).join(" · "), p: best.p };
   const text = book.read?.title || book.read?.text;
   if (busy && !best) return { title: text || "Book found", detail: book.read ? "Not looked up yet" : "Not read yet", p: null };
@@ -324,7 +325,8 @@ async function photoView(id, bookId) {
   const status = el("div"), next = el("div"), count = el("h2"), list = el("ol", { className: "books" }), cut = el("details"), background = el("details");
   const entries = (books, busy) => books.map(b => { const n = bookName(b, busy);
       return el("li", {}, el("button", { "aria-current": String(b.id === +bookId), onclick: () => { location.hash = `#/photo/${id}/${b.id}`; } },
-        el("span", {}, b.is_book < 0.5 && b.is_book != null ? `Probably not a book: ${n.title}` : n.title, el("div", { className: "soft" }, n.detail)),
+        el("span", {}, b.is_book < 0.5 && b.is_book != null ? `${b.answer === NOT_A_BOOK ? "Not" : "Probably not"} a book: ${n.title}` : n.title,
+          el("div", { className: "soft" }, [n.detail, b.answer && "answered by you"].filter(Boolean).join(" · "))),
         el("span", { className: "pct" }, pct(n.p)))); });
   // Shops stock several of a title. Only at home does each copy matter.
   const onePerTitle = books => {
@@ -401,7 +403,7 @@ function overlapPanel(photo) {
 
 const TRAIL = {
   outline: () => "outlined it", text: v => `read “${v.text || "nothing"}”${v.design ? ` (${v.design})` : ""}`,
-  isbn: v => `gave ISBN ${v.isbn}`, is_book: v => v.is_book === "yes" ? "called it a book" : "called it not a book" };
+  isbn: v => `gave ISBN ${v.isbn}`, is_book: v => v.is_book === "yes" ? "called it a book" : "called it not a book", answer_cleared: () => "cleared the answer" };
 function trailItem(e) {
   const person = e.source.startsWith("user:");
   const what = TRAIL[e.type]?.(e.value) ?? `${e.polarity > 0 ? "support" : "reject"}${person ? "" : "s"} ${e.label ? `“${e.label}”` : "none of these"}${e.type === "edition" ? " (edition)" : ""}`;
@@ -411,6 +413,22 @@ function trailItem(e) {
 }
 function bookPanel(book, { busy, adjust, again }) {
   const vote = body => attempt(async () => { await api(`sightings/${book.id}/verdict`, { suggestion_visible: book.works.length > 1, ...body }); await render(); });
+  // A filled dot is always the person's answer, and a percentage always how sure the app is. Buttons are only for actions.
+  const answered = (id, body) => attempt(async () => {
+    try { await api(`sightings/${book.id}/${id}`, body); say(id === "clear" ? "Answer cleared" : "Answer saved"); }
+    finally { await render(); view.querySelector(".answers input:checked")?.focus({ preventScroll: true }); }
+  });
+  const option = (value, label, detail, sure, body) => { const p = book.answer === NOT_A_BOOK ? null : sure; return el("label", { className: "answer" },
+    el("input", { type: "radio", name: "answer", checked: book.answer === value, onchange: answered("verdict", { suggestion_visible: book.works.length > 1, ...body }) }),
+    el("span", { className: "grow" }, label, detail ? el("div", { className: "soft" }, detail) : null,
+      p == null ? null : el("meter", { min: 0, max: 1, value: p, "aria-hidden": "true" })), el("span", { className: "pct" }, pct(p))); };
+  const titles = book.works.filter(c => c.candidate !== OTHER), other = book.works.find(c => c.candidate === OTHER);
+  const answers = el("fieldset", { className: "answers" }, el("legend", {}, "What is this?"),
+    el("p", { className: "soft" }, book.answer ? "The filled dot is your answer. " : "You haven’t answered yet. ", book.answer === NOT_A_BOOK ? "" : `Percentages are how sure the app is${book.answer ? ", counting your answer" : ""}. They are not yet checked against real accuracy.`),
+    titles.map(c => option(c.candidate, c.title, c.detail, c.p, { kind: "work", work_id: +c.candidate })),
+    option(OTHER, titles.length ? "A book, but none of these or I can’t tell" : "A book, but I can’t tell which", "", titles.length ? other?.p : null, { kind: "work", cannot_tell: true }),
+    option(NOT_A_BOOK, "Not a book", "", null, { kind: "is_book", is_book: "no" }),
+    book.answer ? el("button", { type: "button", onclick: answered("clear", {}) }, "Clear my answer") : null);
   const results = el("div");
   const title = el("input", { placeholder: "Title", "aria-label": "Title", required: true, value: book.read?.title ?? "" });
   const author = el("input", { placeholder: "Author", "aria-label": "Author", value: book.read?.author ?? "" });
@@ -433,27 +451,19 @@ function bookPanel(book, { busy, adjust, again }) {
     book.read ? el("p", { className: "soft" }, `Reads: ${book.read.text || "nothing legible"}`) : null,
     book.job?.active ? el("div", { className: "row" }, el("span", { className: "spinner", "aria-hidden": "true" }), jobText(book.job)) : null,
     book.errors.length ? el("p", { className: "warn" }, `Last problem: ${book.errors.at(-1).error}`) : null,
-    book.works.map(c => el("div", { className: "candidate" }, el("div", { className: "row" },
-      el("span", {}, c.candidate === OTHER ? "None of these" : c.title, el("div", { className: "soft" }, c.detail ?? "")),
-      el("span", { className: "row" }, el("span", { className: "pct" }, pct(c.p)), c.candidate === OTHER ? null : [
-        el("button", { "aria-label": `Yes, ${c.title}`, onclick: vote({ kind: "work", work_id: +c.candidate }) }, "Yes"),
-        el("button", { "aria-label": `No, not ${c.title}`, onclick: vote({ kind: "work", work_id: +c.candidate, polarity: -1 }) }, "No")])),
-      el("meter", { min: 0, max: 1, value: c.p, "aria-label": "Probability" }))),
-    el("p", { className: "soft" }, "Percentages are a starting formula, not yet checked against real accuracy."),
+    answers,
     book.editions.filter(e => e.candidate !== OTHER).map(e => el("p", {}, `Edition: ${e.title}, ${e.detail} (${pct(e.p)})`)),
-    el("div", { className: "row" }, el("button", { onclick: vote({ kind: "work", cannot_tell: true }) }, "Can’t tell"),
-      el("button", { onclick: vote({ kind: "is_book", is_book: book.is_book < 0.5 ? "yes" : "no" }) }, book.is_book < 0.5 ? "It is a book" : "Not a book"),
-      el("button", { onclick: adjust }, "Adjust outline"), el("button", { disabled: busy, onclick: again }, "Read again")),
-    el("details", {}, el("summary", {}, "It’s something else"), el("form", { className: "row", onsubmit: search }, title, author, el("button", {}, "Search")), results),
+    el("details", {}, el("summary", {}, "It’s another title: search for it"), el("form", { className: "row", onsubmit: search }, title, author, el("button", {}, "Search")), results),
     el("details", {}, el("summary", {}, "Add ISBN or barcode"),
       el("form", { className: "row", onsubmit: attempt(async () => scanned(await api(`sightings/${book.id}/isbn`, { isbn: isbn.value }))) }, isbn, el("button", {}, "Save ISBN")),
       filePicker("Photograph barcode", async e => scanned(await api(`sightings/${book.id}/barcode`, upload(e.target.files[0]))), { capture: "environment" })),
+    el("div", { className: "row" }, el("button", { onclick: adjust }, "Adjust outline"), el("button", { disabled: busy, onclick: again }, "Read again")),
     el("details", {}, el("summary", {}, `Why? ${book.trail.length} pieces of evidence`), el("ol", { className: "trail" }, book.trail.map(trailItem)),
       el("h2", {}, "How the belief changed"), el("ol", { className: "trail" }, book.history.map(h =>
         el("li", {}, h.candidates.map(c => `${c.candidate === OTHER ? "None of these" : c.title} ${pct(c.p)}`).join(", "))))));
 }
 
-const isEditing = () => !!(document.activeElement?.matches("input, select") || uploading || document.querySelector(".drawing, .zoom, details[open]"));
+const isEditing = () => !!(document.activeElement?.matches("input:not([type=radio]), select") || uploading || document.querySelector(".drawing, .zoom, details[open]"));
 function poll(update) {
   clearTimeout(timer);
   const mine = visit;

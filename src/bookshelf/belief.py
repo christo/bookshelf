@@ -29,6 +29,8 @@ OPERATOR_WEIGHT = 2.5
 OTHER = "other"
 YES, NO = "yes", "no"
 ANY_TYPE = "*"
+CLEARED = "answer_cleared"  # evidence that a person took back everything they had said about a book
+NOT_A_BOOK = "not_a_book"
 BOOK_PRIOR_SCORE = 2.0
 SURE = 0.8  # shown as identified
 
@@ -93,9 +95,24 @@ def _rows(con, sighting_id: int, evidence_type: str) -> list[sqlite3.Row]:
     key = {"work": "$.work_id", "edition": "$.edition_id", "is_book": "$.is_book"}[evidence_type]
     return con.execute(
         "SELECT *, CAST(COALESCE(json_extract(value, ?), ?) AS TEXT) AS candidate FROM evidence "
-        "WHERE subject_type = 'sighting' AND subject_id = ? AND type = ? ORDER BY id",
-        (key, OTHER, sighting_id, evidence_type),
+        "WHERE subject_type = 'sighting' AND subject_id = ? AND type = ? AND (model_run_id IS NOT NULL OR id > COALESCE("
+        "(SELECT MAX(id) FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND type = ?), 0)) ORDER BY id",
+        (key, OTHER, sighting_id, evidence_type, sighting_id, CLEARED),
     ).fetchall()
+
+
+def answer(con: db.Database, sighting_id: int) -> str | None:
+    """What a person last said this is: a work's id, OTHER, NOT_A_BOOK, or None if they have not said."""
+    said = [r for kind in ("work", "is_book") for r in _rows(con, sighting_id, kind) if r["model_run_id"] is None]
+    current = None
+    for r in sorted(said, key=lambda r: r["id"]):
+        if r["type"] == "is_book":
+            current = NOT_A_BOOK if r["candidate"] == NO else None if current == NOT_A_BOOK else current
+        elif r["polarity"] > 0:
+            current = r["candidate"]
+        elif current == r["candidate"]:
+            current = None
+    return current
 
 
 def revise(con: db.Database, sighting_id: int) -> None:
