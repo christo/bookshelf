@@ -50,7 +50,7 @@ MODEL, SECOND = "qwen3.5-4b", "qwen3.5-9b"
 ISBN = "9780441013593"
 DUNE = {"key": "/works/OL1W", "title": "Dune", "author_name": ["Frank Herbert"], "first_publish_year": 1965}
 MESSIAH = {"key": "/works/OL2W", "title": "Dune Messiah", "author_name": ["Frank Herbert"], "first_publish_year": 1969}
-READ = {"is_book": True, "text": "DUNE Herbert", "title": "Dune", "author": "Frank Herbert", "publisher": "",
+READ = {"is_publication": True, "kind": "book", "issue": "", "text": "DUNE Herbert", "title": "Dune", "author": "Frank Herbert", "publisher": "",
         "design": "", "confidence": 0.99}
 
 
@@ -811,3 +811,21 @@ def test_place_names_are_suggested_from_nearby_photos_and_from_the_map_only_when
     found = client.post(f"/api/photos/{ids[2]}/map-names").json()
     assert [(p["name"], p["type"]) for p in found] == [("Near Library", "public library"), ("Far Books", "bookshop"), ("Riverside", "unknown")]
     assert asked
+
+
+@pytest.mark.parametrize("read, title, looked_up", [
+    ({"title": "Tide", "author": "", "kind": "periodical", "issue": "Vol. 3"}, "Tide, Vol. 3", False),
+    ({"title": "Tide", "author": "", "kind": "book", "issue": ""}, "Tide", True),
+    ({"title": "Tide", "author": "Ann Lee", "kind": "periodical", "issue": "April 2024"}, "Tide", True)])  # a dated proof
+def test_an_issue_of_a_magazine_is_its_own_publication(client, monkeypatch, read, title, looked_up):
+    pipeline, asked = client.app.state.pipeline, []
+    monkeypatch.setitem(pipeline.settings, "second_model", "")
+    monkeypatch.setattr(pipeline.library, "_get", lambda *a, **k: asked.append(a) or {"docs": []})
+    monkeypatch.setattr(pipeline.runner, "ask", lambda *a: {"choices": [{"message": {"content": json.dumps(READ | read)}}]}, raising=False)
+    photo = finished(client, client.post("/api/photos", files={"file": png("pink")}).json()["id"])
+    assert photo["books"][0]["works"][0]["title"] == title and bool(asked) == looked_up
+
+
+def test_a_person_can_name_an_issue(client, photo):
+    said = verdict(client, photo["books"][0], title="Tide", issue="Vol. 3")
+    assert said["works"][0]["title"] == "Tide, Vol. 3" and said["answer"] == said["works"][0]["candidate"]

@@ -38,6 +38,7 @@ from .pipeline import (
     sightings_of,
     split_sightings,
     usable,
+    with_issue,
 )
 from .places import MapNames, known_nearby
 from .work import BACKGROUND, URGENT, Worker
@@ -95,9 +96,10 @@ class Verdict(BaseModel):
     work_key: str | None = None
     title: str = Field("", max_length=500)
     authors: str = Field("", max_length=500)
+    issue: str = Field("", max_length=60)
     cannot_tell: bool = False
     is_book: Literal["yes", "no"] = "yes"
-    thing: Literal["magazine", "poster", "photo", "sign", "bookend", "something else"] | None = None
+    thing: Literal["poster", "photo", "sign", "bookend", "something else"] | None = None
     suggestion_visible: bool = True
 
 
@@ -522,7 +524,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
             if v.work_key:
                 work_id = save_work(con, {"key": v.work_key, "title": v.title.strip(), "author_name": [v.authors]})
             else:
-                work_id = db.insert(con, "work", title=v.title.strip(), authors=v.authors.strip())
+                work_id = db.insert(con, "work", title=with_issue(v.title.strip(), v.issue), authors=v.authors.strip())
             value = {"work_id": work_id}
         else:
             raise HTTPException(httpx.codes.BAD_REQUEST, "Choose a title")

@@ -18,4 +18,5 @@ The milestones are in [SPEC.md](SPEC.md). This list is for smaller things found 
 - [ ] Look-alike thin spines are sometimes paired with the book next door in overlapping photos
 - [ ] Two thin books are sometimes outlined as one
 - [ ] Places with the same rough name share one type, and cannot be told apart without coordinates
+- [ ] Look magazines up in a catalogue of periodicals (Open Library lists only books)
 - [ ] Percentages are not yet calibrated against real accuracy

@@ -226,7 +226,7 @@ async function booksView() {
         el("div", { className: "soft" }, [n.detail, whereText(where), whenText(time), photos > 1 && `in ${photos} photos`].filter(Boolean).join(" · "))),
       el("span", { className: "pct" }, pct(n.p))))));
   fill(view, el("h1", {}, plural(list.length, "book")),
-    el("p", { className: "soft" }, "A book seen in several overlapping photos is listed once. Extra copies are counted only at places marked as home."),
+    el("p", { className: "soft" }, "Magazines and other publications count as books. One seen in several overlapping photos is listed once. Extra copies are counted only at places marked as home."),
     el("input", { type: "search", placeholder: "Filter by title or author", "aria-label": "Filter books", oninput: e => show(e.target.value) }), items);
   show("");
 }
@@ -422,7 +422,7 @@ function overlapPanel(photo) {
 
 const TRAIL = {
   outline: () => "outlined it", text: v => `read “${v.text || "nothing"}”${v.design ? ` (${v.design})` : ""}`,
-  isbn: v => `gave ISBN ${v.isbn}`, is_book: v => v.is_book === "yes" ? "called it a book" : "called it not a book", answer_cleared: () => "cleared the answer", covered_by: () => "said what is in front of it" };
+  isbn: v => `gave ISBN ${v.isbn}`, is_book: v => v.is_book === "yes" ? "called it a publication" : "called it not a publication", answer_cleared: () => "cleared the answer", covered_by: () => "said what is in front of it" };
 function trailItem(e) {
   const person = e.source.startsWith("user:");
   const what = TRAIL[e.type]?.(e.value) ?? `${e.polarity > 0 ? "support" : "reject"}${person ? "" : "s"} ${e.label ? `“${e.label}”` : "none of these"}${e.type === "edition" ? " (edition)" : ""}`;
@@ -430,7 +430,7 @@ function trailItem(e) {
     e.duration_s != null && `${e.duration_s}s`, e.crop_hash && `crop ${e.crop_hash.slice(0, 8)}`, localTime(e.created_at)];
   return el("li", {}, `${person ? "You" : e.model ?? e.source} ${what}`, el("div", { className: "soft" }, facts.filter(Boolean).join(" · ")));
 }
-const THINGS = ["magazine", "poster", "photo", "sign", "bookend", "something else"];
+const THINGS = ["poster", "photo", "sign", "bookend", "something else"];
 function bookPanel(book, { busy, adjust, again, addInFront }) {
   const vote = body => attempt(async () => { await api(`sightings/${book.id}/verdict`, { suggestion_visible: book.works.length > 1, ...body }); await render(); });
   // A filled dot is always the person's answer, and a percentage always how sure the app is. Buttons are only for actions.
@@ -446,8 +446,8 @@ function bookPanel(book, { busy, adjust, again, addInFront }) {
   const answers = el("fieldset", { className: "answers" }, el("legend", {}, "What is this?"),
     el("p", { className: "soft" }, book.answer ? "The filled dot is your answer. " : "You haven’t answered yet. ", book.answer === NOT_A_BOOK ? "" : `Percentages are how sure the app is${book.answer ? ", counting your answer" : ""}. They are not yet checked against real accuracy.`),
     titles.map(c => option(c.candidate, c.title, c.detail, c.p, { kind: "work", work_id: +c.candidate })),
-    option(OTHER, titles.length ? "A book, but none of these or I can’t tell" : "A book, but I can’t tell which", "", titles.length ? other?.p : null, { kind: "work", cannot_tell: true }),
-    option(NOT_A_BOOK, "Not a book", "", null, { kind: "is_book", is_book: "no" }),
+    option(OTHER, titles.length ? "A book or magazine, but none of these or I can’t tell" : "A book or magazine, but I can’t tell which", "", titles.length ? other?.p : null, { kind: "work", cannot_tell: true }),
+    option(NOT_A_BOOK, "Not a book or magazine", "", null, { kind: "is_book", is_book: "no" }),
     book.answer === NOT_A_BOOK ? el("div", { className: "kinds", role: "radiogroup", "aria-label": "What is it, then?" }, THINGS.map(thing => el("label", {},
       el("input", { type: "radio", name: "thing", checked: book.thing === thing, onchange: answered("verdict", { kind: "is_book", is_book: "no", thing }) }), thing[0].toUpperCase() + thing.slice(1)))) : null,
     book.answer ? el("button", { type: "button", onclick: answered("clear", {}) }, "Clear my answer") : null);
@@ -460,9 +460,10 @@ function bookPanel(book, { busy, adjust, again, addInFront }) {
   const results = el("div");
   const title = el("input", { placeholder: "Title", "aria-label": "Title", required: true, value: book.read?.title ?? "" });
   const author = el("input", { placeholder: "Author", "aria-label": "Author", value: book.read?.author ?? "" });
+  const issue = el("input", { placeholder: "Issue, for a magazine", "aria-label": "Issue, for a magazine", value: book.read?.issue ?? "" });
   const search = attempt(async () => {
     results.replaceChildren("Searching…");
-    const own = el("button", { onclick: vote({ kind: "work", title: title.value, authors: author.value }) }, "Use what I typed");
+    const own = el("button", { onclick: vote({ kind: "work", title: title.value, authors: author.value, issue: issue.value }) }, "Use what I typed");
     try {
       const found = await api(`search?${new URLSearchParams({ title: title.value, author: author.value })}`);
       results.replaceChildren(...found.map(d => { const authors = (d.author_name ?? []).join(", ");
@@ -481,7 +482,7 @@ function bookPanel(book, { busy, adjust, again, addInFront }) {
     book.errors.length ? el("p", { className: "warn" }, `Last problem: ${book.errors.at(-1).error}`) : null,
     answers,
     book.editions.filter(e => e.candidate !== OTHER).map(e => el("p", {}, `Edition: ${e.title}, ${e.detail} (${pct(e.p)})`)),
-    el("details", {}, el("summary", {}, "It’s another title: search for it"), el("form", { className: "row", onsubmit: search }, title, author, el("button", {}, "Search")), results),
+    el("details", {}, el("summary", {}, "It’s another title: search for it"), el("form", { className: "row", onsubmit: search }, title, author, issue, el("button", {}, "Search")), results),
     el("details", {}, el("summary", {}, "Add ISBN or barcode"),
       el("form", { className: "row", onsubmit: attempt(async () => scanned(await api(`sightings/${book.id}/isbn`, { isbn: isbn.value }))) }, isbn, el("button", {}, "Save ISBN")),
       filePicker("Photograph barcode", async e => scanned(await api(`sightings/${book.id}/barcode`, upload(e.target.files[0]))), { capture: "environment" })),

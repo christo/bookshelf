@@ -1,6 +1,7 @@
 # Bookshelf
 
 Local test bench for one question: which books are in these shelf photos, where, when, and how sure are we?
+Magazines and other publications count as books; each issue is its own.
 The full specification is in [SPEC.md](SPEC.md). Milestone 1 is built, and overlapping photos of a shelf are joined (part of milestone 5).
 
 ## Install on a new computer

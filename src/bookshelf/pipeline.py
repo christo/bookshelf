@@ -47,12 +47,18 @@ STUTTER = re.compile(r"(.{1,4}?)\1{9,}", re.DOTALL)  # a model stuck repeating i
 MIN_OUTLINE_AREA = 20
 MAX_TEXT = 200
 
-READ_PROMPT_VERSION = "read-1"
+READ_PROMPT_VERSION = "read-2"
 MATCHING = "+match-2"  # change when better matching is worth looking up unsure books again
 READ_PROMPT = (
-    "This crop shows one book spine or cover, possibly with slivers of its neighbours. Transcribe only the main book. "
+    "This crop shows the spine or cover of one book, magazine or other publication, possibly with slivers of its "
+    "neighbours. Transcribe only the main one. "
     "Copy text exactly as printed, in its original language. Use an empty string for anything you cannot read: never "
-    "guess. 'design' briefly notes colours, typography, logo, stickers and wear. Return JSON.")
+    "guess. 'kind' is 'periodical' only for a magazine, journal or zine that comes out in issues, and 'issue' is then its "
+    "printed volume, number or date; for a book leave 'issue' empty. 'is_publication' is false only if this is neither a "
+    "book nor a periodical, such as a sign or a bookend. 'design' briefly notes colours, typography, logo, stickers and wear. Return JSON.")
+
+
+BOOK, PERIODICAL = "book", "periodical"
 
 
 def text_field(limit: int = MAX_TEXT) -> dict:
@@ -60,9 +66,15 @@ def text_field(limit: int = MAX_TEXT) -> dict:
 
 
 READ_SCHEMA = {"type": "object", "properties": {
-    "is_book": {"type": "boolean"}, "text": text_field(), "title": text_field(), "author": text_field(),
+    "is_publication": {"type": "boolean"}, "kind": {"enum": [BOOK, PERIODICAL]}, "issue": text_field(60), "text": text_field(), "title": text_field(), "author": text_field(),
     "publisher": text_field(60), "design": text_field(120), "confidence": {"type": "number"}},
-    "required": ["is_book", "text", "title", "author", "publisher", "design", "confidence"]}
+    "required": ["is_publication", "kind", "issue", "text", "title", "author", "publisher", "design", "confidence"]}
+
+
+def with_issue(title: str, issue: str) -> str:
+    """Each issue of a magazine is a different thing to own."""
+    issue = issue.strip()
+    return f"{title}, {issue}" if title and issue and issue.lower() not in title.lower() else title
 
 
 def usable(quad: list[list[float]]) -> list[list[float]] | None:
@@ -445,6 +457,7 @@ class Pipeline:
             return
         try:
             seen = json.loads(answer["choices"][0]["message"]["content"])
+            seen["is_book"] = seen.pop("is_publication")  # magazines are tracked just as books are
         except ValueError:
             self._record("read", model, version, started, raw_output=answer, error="answer was cut short", **fields)
             return
@@ -470,7 +483,9 @@ class Pipeline:
         started, version = time.monotonic(), self.runner.version(model) + MATCHING
         fields = {"method": "catalogue search", "photo_id": photo_id, "sighting_id": sighting_id}
         try:
-            docs = self.library.search(title, author, seen["text"]) if title else []
+            # The catalogues list books. A magazine's name there is usually some other book.
+            periodical = seen.get("kind") == PERIODICAL and not author
+            docs = self.library.search(title, author, seen["text"]) if title and not periodical else []
         except (httpx.HTTPError, RuntimeError) as error:
             self._record("identify", model, version, started, error=repr(error), **fields)
             belief.revise(self.con, sighting_id)
@@ -478,6 +493,8 @@ class Pipeline:
         run = self._record("identify", model, version, started, raw_output=docs, **fields)
         candidates = [({"work_id": save_work(self.con, d)}, round(d["score"], 4))
                       for d in docs if d["score"] >= MIN_CANDIDATE_SCORE]
+        if periodical:
+            title, author = with_issue(title, seen["issue"]), ""
         if searchable(title) and all(score < GOOD_MATCH for _, score in candidates):
             candidates.append(({"work_id": save_as_read(self.con, title, author)},
                                AS_READ_SCORE if author else AS_READ_NO_AUTHOR_SCORE))
