@@ -62,6 +62,7 @@ api_key = "..."
 | `src/bookshelf/outline.py` | traces each book in a photo |
 | `src/bookshelf/overlaps.py` | lines up photos of the same shelf |
 | `src/bookshelf/copies.py` | decides which books in different photos are the same copy |
+| `src/bookshelf/history.py` | keeps every time and place a photo has had, and where each came from |
 | `src/bookshelf/work.py` | lets new photos go ahead of background work |
 | `data/originals` | photos as uploaded, stored by hash |
 | `data/bookshelf.sqlite` | everything else; evidence is append-only |

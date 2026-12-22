@@ -2,6 +2,10 @@ CREATE TABLE IF NOT EXISTS user (id INTEGER PRIMARY KEY, name TEXT NOT NULL, rol
 CREATE TABLE IF NOT EXISTS place (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, type TEXT NOT NULL DEFAULT 'unknown',
   latitude REAL, longitude REAL, visibility TEXT NOT NULL DEFAULT 'private');
+-- place.type is the latest of these.
+CREATE TABLE IF NOT EXISTS place_type (
+  id INTEGER PRIMARY KEY, place_id INTEGER NOT NULL REFERENCES place, type TEXT NOT NULL, source TEXT NOT NULL,
+  created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS photo (
   id INTEGER PRIMARY KEY, file_hash TEXT NOT NULL UNIQUE, file_name TEXT, width INTEGER, height INTEGER,
   uploaded_by INTEGER NOT NULL REFERENCES user, uploaded_at TEXT NOT NULL, capture_session TEXT);

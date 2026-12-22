@@ -58,8 +58,9 @@ const whenText = t => t.precision === "unknown" ? "Time unknown"
 const whereText = l => l.place_name || (l.latitude == null ? "Place unknown" : `${l.latitude.toFixed(4)}, ${l.longitude.toFixed(4)}`);
 const SOURCES = { file: "saved in the photo file when it was taken", device: "from this device’s location",
   upload: "assumed from when you uploaded it" };
-const sourceText = row => SOURCES[row.source] ?? "entered by you";
+const sourceText = row => SOURCES[row.origin] ?? "entered by you";
 const nearText = l => l.latitude == null ? "" : `${l.latitude.toFixed(4)}, ${l.longitude.toFixed(4)}${l.accuracy_m ? `, within about ${Math.round(l.accuracy_m)} m` : ""}`;
+const placeText = l => [l.place_name || "Not named", l.place_type !== "unknown" && !l.place_name.toLowerCase().includes(l.place_type) && l.place_type].filter(Boolean).join(" · ");
 const mapLink = l => el("a", { target: "_blank", rel: "noreferrer",
   href: `https://www.openstreetmap.org/?mlat=${l.latitude}&mlon=${l.longitude}#map=${MAP_ZOOM}/${l.latitude}/${l.longitude}` }, "Show on map");
 const currentPosition = () => new Promise(resolve => window.isSecureContext && navigator.geolocation
@@ -229,10 +230,11 @@ function timeForm(photo) {
   const value = el("input", { "aria-label": "Time taken" });
   const sync = () => { value.type = types[precision.value]; value.hidden = precision.value === "unknown"; };
   precision.value = photo.time.precision; sync();
-  value.value = photo.time.precision === "exact" ? photo.time.taken_at.slice(0, 16) : photo.time.taken_at || "";
+  const shown = value.value = photo.time.precision === "exact" ? photo.time.taken_at.slice(0, 16) : photo.time.taken_at || "";
   precision.onchange = () => { value.value = ""; sync(); };
   return el("form", { className: "row", onsubmit: attempt(async () => {
-    await api(`photos/${photo.id}/time`, { precision: precision.value, taken_at: precision.value === "unknown" ? "" : value.value });
+    await api(`photos/${photo.id}/time`, { precision: precision.value, taken_at: precision.value === "unknown" ? ""
+      : precision.value === photo.time.precision && value.value === shown ? photo.time.taken_at : value.value });
     await render(); }) }, precision, value, el("button", {}, "Save time"));
 }
 async function placeForm(photo) {
@@ -243,15 +245,33 @@ async function placeForm(photo) {
   name.onchange = () => { type.value = places.find(p => p.name === name.value)?.type ?? type.value; };
   const number = (label, value) => el("input", { type: "number", step: "any", placeholder: label, "aria-label": label, value: value ?? "" });
   const lat = number("Latitude", l.latitude), lon = number("Longitude", l.longitude);
+  const samePoint = () => lat.value === String(l.latitude ?? "") && lon.value === String(l.longitude ?? "");
   let accuracy = l.accuracy_m, source = "user";
   const here = !window.isSecureContext ? null : el("button", { type: "button", onclick: () => navigator.geolocation.getCurrentPosition(({ coords }) => { lat.value = coords.latitude; lon.value = coords.longitude; accuracy = coords.accuracy; source = "device"; },
       () => say("Location not available. You can leave it unknown."), { enableHighAccuracy: true }) }, "Use where I am now");
-  lat.oninput = lon.oninput = () => { accuracy = null; source = "user"; };
+  lat.oninput = lon.oninput = () => { accuracy = samePoint() ? l.accuracy_m : null; source = "user"; };
   const clear = el("button", { type: "button", onclick: () => { name.value = lat.value = lon.value = ""; type.value = "unknown"; accuracy = null; source = "user"; } }, "Clear");
   return el("form", { className: "row", autocomplete: "off", onsubmit: attempt(async () => {
     await api(`photos/${photo.id}/location`, { place_name: name.value, place_type: type.value, accuracy_m: accuracy, source,
       latitude: lat.value === "" ? null : +lat.value, longitude: lon.value === "" ? null : +lon.value });
     await render(); }) }, name, el("datalist", { id: "places" }, places.map(p => el("option", { value: p.name }))), type, lat, lon, here, clear, el("button", {}, "Save place"));
+}
+
+// Every value a photo's time or place has had, newest first. Using an old one again adds an entry; nothing is removed.
+function history(photo) {
+  const list = (title, rows, path, describe, body) => {
+    const lines = rows.map(describe), kept = rows.map((row, i) => [row, lines[i]]).filter(([, line], i) => !i || String(line) !== String(lines[i - 1])).reverse();
+    return kept.length < 2 ? null : [el("h2", {}, title), el("ul", { className: "history" }, kept.map(([row, line], i) => el("li", {},
+      el("div", {}, line.map(text => el("div", {}, text)), el("div", { className: "soft" }, `${row === rows[0] ? "Added with the photo" : "Changed"} ${localTime(row.created_at)}`)),
+      i ? el("button", { type: "button", onclick: attempt(async () => { await api(`photos/${photo.id}/${path}`, body(row)); await render(); say("Changed back. The later entry is kept."); }) }, "Use this again")
+        : el("span", { className: "soft" }, "Current"))))];
+  };
+  const times = list("Earlier times", photo.time_history, "time", t => [whenText(t), ...t.taken_at ? [sourceText(t)] : []],
+    t => ({ precision: t.precision, taken_at: t.taken_at ?? "" }));
+  const places = list("Earlier places", photo.location_history, "location",
+    l => [placeText(l), l.latitude == null ? "No coordinates" : `${nearText(l)} (${sourceText(l)})`],
+    ({ place_name, place_type, latitude, longitude, accuracy_m }) => ({ place_name, place_type, latitude, longitude, accuracy_m }));
+  return times || places ? el("details", { className: "editor" }, el("summary", { className: "button" }, "Edit history"), times, places) : null;
 }
 
 const middleOf = quad => [0, 1].map(i => quad.reduce((sum, p) => sum + p[i], 0) / quad.length);
@@ -300,7 +320,7 @@ async function photoView(id, bookId) {
   const job = photo.job, busy = !!job?.active;
   const editor = el("details", { className: "editor" }, el("summary", { className: "button" }, "Edit time and place"),
     el("h2", {}, "Time taken"), timeForm(photo), el("h2", {}, "Place"), await placeForm(photo),
-    el("p", { className: "soft" }, `Earlier values are kept: ${plural(photo.time_history.length - 1, "time")}, ${plural(photo.location_history.length - 1, "place")}.`));
+    el("p", { className: "soft" }, "A rough name is fine, such as “Berlin bookshop”. The coordinates tell places with the same name apart."));
   const status = el("div"), next = el("div"), count = el("h2"), list = el("ol", { className: "books" }), cut = el("details"), background = el("details");
   const entries = (books, busy) => books.map(b => { const n = bookName(b, busy);
       return el("li", {}, el("button", { "aria-current": String(b.id === +bookId), onclick: () => { location.hash = `#/photo/${id}/${b.id}`; } },
@@ -347,9 +367,10 @@ async function photoView(id, bookId) {
           el("button", { disabled: busy, onclick: run(["find", "read", "identify"]), title: "Outlines and reads every book again. Your corrections are kept." }, "Outline and read again")),
         el("dl", { className: "facts" },
           el("dt", {}, "Taken"), el("dd", {}, whenText(photo.time), photo.time.taken_at ? el("div", { className: "soft" }, sourceText(photo.time)) : null),
-          el("dt", {}, "Place"), el("dd", {}, photo.location.place_name || (photo.location.latitude == null ? "Unknown" : "Not named yet"),
+          el("dt", {}, "Place"), el("dd", {}, photo.location.place_name ? placeText(photo.location) : photo.location.latitude == null ? "Unknown" : "Not named yet",
+            photo.location.place_name ? el("div", { className: "soft" }, "named by you") : null,
             photo.location.latitude == null ? null : el("div", { className: "soft" }, `${nearText(photo.location)} (${sourceText(photo.location)})`, el("div", {}, mapLink(photo.location))))),
-        editor)));
+        editor, history(photo))));
   if (book) {
     const at = photo.books.findIndex(b => b.id === book.id), go = step => { const next = photo.books[at + step]; return el("button", { disabled: !next, onclick: () => { location.hash = `#/photo/${id}/${next.id}`; } }, step < 0 ? "Previous book" : "Next book"); };
     const adjust = () => edit(photo.books[at]?.quad ?? book.quad, async quad => {

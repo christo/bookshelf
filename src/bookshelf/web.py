@@ -21,6 +21,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import belief, db, photos
 from .copies import Copies, Seen, top_work
+from .history import Sites, save_place, versions
 from .openlibrary import AS_READ, save_edition, save_work, valid_isbn
 from .outline import reading_order
 from .pipeline import (
@@ -209,11 +210,11 @@ def create_app(settings: dict, root: Path) -> FastAPI:
                 j.active and (j.priority, j.number) < (job.priority, job.number) for j in all_jobs())}
 
     def describe_photo(photo, seen: Seen) -> dict:
-        taken, where = db.latest(con, "photo_time", photo["id"]), db.latest(con, "photo_location", photo["id"])
-        place = need("place", where["place_id"]) if where and where["place_id"] else None
+        taken, where = (versions(con, table, photo["id"])[-1] for table in ("photo_time", "photo_location"))
+        if where["place_id"]:
+            where["place_type"] = need("place", where["place_id"])["type"]  # may have been changed from another photo
         return dict(photo) | {
-            "time": dict(taken), "location": dict(where) | {
-                "place_name": place["name"] if place else "", "place_type": place["type"] if place else "unknown"},
+            "time": taken, "location": where,
             "book_count": len(sightings_of(con, photo["id"])),
             "overlaps": [{"photo_id": p, "books": n} for p, n in seen.overlapping(photo["id"]).items()], "job": describe_job(jobs, photo["id"])}
 
@@ -300,9 +301,10 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     @app.get("/api/books")
     def books():
         """One entry per copy at home. Elsewhere, stock of the same title is one entry."""
-        seen, listed, entries = copies.current(), set(), {}
+        seen, listed, entries, sites = copies.current(), set(), {}, Sites()
         for photo in con.execute("SELECT * FROM photo ORDER BY id DESC").fetchall():
             about = describe_photo(photo, seen)
+            site = sites.of(about["location"])
             for s in sightings_of(con, photo["id"]):
                 if next((c["p"] for c in belief.current(con, s, "is_book") if c["candidate"] == belief.NO), 0) > 0.5:
                     continue
@@ -313,7 +315,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
                 listed.add(best)
                 work = top_work(con, best)
                 sure = work and work["p"] >= belief.SURE
-                key = (about["location"]["place_id"], work["candidate"]) if sure else best
+                key = (site, work["candidate"]) if sure else best
                 entry = entries.setdefault(key, {
                     "photo_id": best_photo, "book": describe_sighting(best), "time": about["time"],
                     "location": about["location"], "photos": set(), "per_photo": {}})
@@ -339,9 +341,8 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         books, cut, background = (reading_order([describe_in_photo(photo_id, s, seen) for s in part]) for part in split_sightings(con, photo_id))
         return photo | {
             "books": books, "partial": cut, "background": background, "cut_sides": seen.cut_sides(photo_id),
-            "time_history": rows("SELECT * FROM photo_time WHERE photo_id = ? ORDER BY id", photo_id),
-            "location_history": rows("SELECT l.*, p.name AS place_name FROM photo_location l LEFT JOIN place p "
-                                     "ON p.id = l.place_id WHERE photo_id = ? ORDER BY l.id", photo_id)}
+            "time_history": versions(con, "photo_time", photo_id),
+            "location_history": versions(con, "photo_location", photo_id)}
 
     @app.post("/api/photos/{photo_id}/run")
     def run(photo_id: int, request: RunRequest):
@@ -356,6 +357,9 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         need("photo", photo_id)
         if not re.fullmatch(TIME_PATTERNS[edit.precision], edit.taken_at):
             raise HTTPException(httpx.codes.BAD_REQUEST, f"Time does not match precision '{edit.precision}'")
+        now = versions(con, "photo_time", photo_id)[-1]
+        if (edit.taken_at or None, edit.precision) == (now["taken_at"], now["precision"]):
+            return {"ok": True}
         db.insert(con, "photo_time", photo_id=photo_id, taken_at=edit.taken_at or None, precision=edit.precision,
                   source=db.OPERATOR, created_at=db.now())
         return {"ok": True}
@@ -365,14 +369,12 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         need("photo", photo_id)
         if (edit.latitude is None) != (edit.longitude is None):
             raise HTTPException(httpx.codes.BAD_REQUEST, "Give both latitude and longitude, or neither")
-        place_id, name = None, edit.place_name.strip()
-        if name:
-            con.execute("INSERT INTO place (name, type, latitude, longitude) VALUES (?, ?, ?, ?) "
-                        "ON CONFLICT (name) DO UPDATE SET type = excluded.type",
-                        (name, edit.place_type, edit.latitude, edit.longitude))
-            place_id = con.execute("SELECT id FROM place WHERE name = ?", (name,)).fetchone()["id"]
-        db.insert(con, "photo_location", photo_id=photo_id, latitude=edit.latitude, longitude=edit.longitude,
-                  accuracy_m=edit.accuracy_m, place_id=place_id, created_at=db.now(),
+        name, now = edit.place_name.strip(), db.latest(con, "photo_location", photo_id)
+        place_id = save_place(con, name, edit.place_type, edit.latitude, edit.longitude) if name else None
+        value = {"latitude": edit.latitude, "longitude": edit.longitude, "accuracy_m": edit.accuracy_m, "place_id": place_id}
+        if value == {k: now[k] for k in value} and versions(con, "photo_location", photo_id)[-1]["place_type"] == edit.place_type:
+            return {"ok": True}
+        db.insert(con, "photo_location", photo_id=photo_id, **value, created_at=db.now(),
                   source=db.OPERATOR if edit.source == "user" else "device")
         return {"ok": True}
 

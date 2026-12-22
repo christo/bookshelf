@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
 
-APPEND_ONLY = ("photo", "photo_time", "photo_location", "evidence", "evidence_link", "model_run", "weight_event", "belief")
+APPEND_ONLY = ("photo", "photo_time", "photo_location", "place_type", "evidence", "evidence_link", "model_run", "weight_event", "belief")
 OPERATOR_ID = 1
 OPERATOR = f"user:{OPERATOR_ID}"
 
@@ -45,6 +45,8 @@ def initialise(con: Database, operator_name: str) -> None:
                 f"BEGIN SELECT RAISE(ABORT, '{table} is append-only'); END"
             )
     con.execute("INSERT OR IGNORE INTO user (id, name, role) VALUES (?, ?, 'operator')", (OPERATOR_ID, operator_name))
+    con.execute("INSERT INTO place_type (place_id, type, source, created_at) SELECT id, type, ?, ? FROM place "
+                "WHERE id NOT IN (SELECT place_id FROM place_type)", (OPERATOR, now()))  # places from before types were kept
 
 
 def insert(con: Database, table: str, **values) -> int:

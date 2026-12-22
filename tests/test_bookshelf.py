@@ -650,3 +650,29 @@ def test_edge_pieces_behind_a_held_book_are_background(client, monkeypatch):
     photo = finished(client, client.post("/api/photos", files={"file": png("teal")}).json()["id"])
     assert (len(photo["books"]), len(photo["partial"]), len(photo["background"])) == (1, 0, 3)
     assert not any(photo["cut_sides"].values())
+
+
+def test_naming_a_place_does_not_claim_its_coordinates(client, photo):
+    url, spot = f"/api/photos/{photo['id']}", {"latitude": 52.5, "longitude": 13.4, "accuracy_m": 20}
+    def save(**value):
+        assert client.post(f"{url}/location", json=value).status_code == 200
+        return client.get(url).json()
+    save(**spot, source="device")
+    named = save(**spot, place_name="Berlin bookshop", place_type="bookshop")
+    assert (named["location"]["origin"], named["location"]["source"]) == ("device", db.OPERATOR)
+    assert len(save(**spot, place_name="Berlin bookshop", place_type="bookshop")["location_history"]) == 3  # nothing changed
+    assert save(**spot | {"latitude": 52.6}, place_name="Berlin bookshop", place_type="bookshop")["location"]["origin"] == db.OPERATOR
+    assert save(**spot, place_name="Berlin bookshop", place_type="bookshop")["location"]["origin"] == "device"
+    retyped = save(**spot, place_name="Berlin bookshop", place_type="public library")
+    assert [v["place_type"] for v in retyped["location_history"]][-2:] == ["bookshop", "public library"]
+
+
+def test_places_sharing_a_rough_name_are_told_apart_by_coordinates(client, monkeypatch):
+    monkeypatch.setattr(FakeOutliner, "quads", [box(300, 0, 500, 1000)])
+    ids = [finished(client, client.post("/api/photos", files={"file": png(c)}).json()["id"])["id"] for c in ("red", "blue", "green")]
+    for photo_id, latitude in zip(ids, (52.5, 52.5005, 52.6), strict=True):
+        book, = client.get(f"/api/photos/{photo_id}").json()["books"]
+        verdict(client, book, work_key=DUNE["key"], title="Dune")
+        client.post(f"/api/photos/{photo_id}/location", json={"latitude": latitude, "longitude": 13.4,
+                                                              "place_name": "Berlin bookshop", "place_type": "bookshop"})
+    assert sorted(len(b["per_photo"]) for b in client.get("/api/books").json()) == [1, 2]
