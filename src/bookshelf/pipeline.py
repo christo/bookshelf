@@ -38,6 +38,7 @@ BOOKS_BETWEEN_PAUSES = 8
 BARELY_MOVED = 0.85  # an outline this close to the one last read needs no new reading
 CROP_MARGIN = 0.02
 UNMATCHED_SCORE = 0.6
+NO_TITLE_SCORE = 0.85  # enough to doubt another model, which may have made up a famous title for a book nobody can read
 MIN_CANDIDATE_SCORE = 0.6
 AS_READ_SCORE, AS_READ_NO_AUTHOR_SCORE = 0.7, 0.65
 EDGE = 8  # outlines this close to the photo's edge may be cut off by it
@@ -499,7 +500,7 @@ class Pipeline:
         if searchable(title) and all(score < GOOD_MATCH for _, score in candidates):
             candidates.append(({"work_id": save_as_read(self.con, title, author)},
                                AS_READ_SCORE if author else AS_READ_NO_AUTHOR_SCORE))
-        for value, score in candidates or [({belief.OTHER: True}, UNMATCHED_SCORE)]:
+        for value, score in candidates or [({belief.OTHER: True}, UNMATCHED_SCORE if title else NO_TITLE_SCORE)]:
             evidence_id = add_evidence(self.con, sighting_id, "work", value, source, raw_score=score, model_run_id=run)
             db.insert(self.con, "evidence_link", evidence_id=evidence_id, based_on_evidence_id=text_id)
         belief.revise(self.con, sighting_id)

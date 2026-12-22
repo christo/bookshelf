@@ -151,6 +151,18 @@ def test_second_model_changes_probability(client, photo):
     assert finished(client, photo["id"])["books"][0]["works"][0]["p"] != photo["books"][0]["works"][0]["p"]
 
 
+def test_a_title_is_doubted_if_another_model_could_read_none(client, monkeypatch):
+    def reading(**fields):
+        return lambda *_: {"choices": [{"message": {"content": json.dumps(READ | fields)}}]}
+    runner = client.app.state.pipeline.runner
+    monkeypatch.setattr(runner, "ask", reading(title="", author="", text=""), raising=False)
+    photo = finished(client, client.post("/api/photos", files={"file": png()}).json()["id"])
+    monkeypatch.setattr(runner, "ask", reading(), raising=False)
+    client.post(f"/api/photos/{photo['id']}/run", json={"model": SECOND})
+    best = finished(client, photo["id"])["books"][0]["works"][0]
+    assert best["title"] == "Dune" and best["p"] < belief.SURE
+
+
 def test_user_outweighs_model_and_can_change_their_mind(client, photo):
     book = photo["books"][0]
     dune, messiah = int(book["works"][0]["candidate"]), save_work(client.con, MESSIAH)
