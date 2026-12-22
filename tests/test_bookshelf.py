@@ -15,7 +15,7 @@ import zxingcpp
 from fastapi.testclient import TestClient
 from PIL import ExifTags, Image, ImageDraw
 
-from bookshelf import belief, db
+from bookshelf import belief, db, overlaps
 from bookshelf.openlibrary import (
     GOOD_MATCH,
     GoogleBooks,
@@ -546,6 +546,33 @@ def test_overlapping_photos_count_each_book_once_until_told_otherwise(client, mo
 
     assert client.post(f"/api/photos/{first['id']}/different-shelf", json={"photo_id": second["id"]}).status_code == 200
     assert client.get(f"/api/photos/{second['id']}").json()["overlaps"] == []
+
+
+def test_a_logo_in_two_photos_does_not_make_them_the_same_shelf(tmp_path):
+    rng = np.random.default_rng(1)
+
+    def noise(width, height):
+        return np.asarray(Image.fromarray(rng.integers(0, 255, (height // 4, width // 4, 3), np.uint8)).resize(
+            (width, height), Image.Resampling.BICUBIC))
+
+    def saved(name, pixels):
+        Image.fromarray(pixels).save(tmp_path / name)
+        return tmp_path / name
+    logo, walls = noise(100, 100), [noise(2000, 600) for _ in range(2)]
+    stamped = []
+    for wall, left in zip(walls, (300, 500), strict=True):
+        wall = wall.copy()
+        wall[200:300, left:left + 100] = logo
+        stamped.append(wall)
+    matrices, matches = overlaps.align(saved("a.png", stamped[0]), saved("b.png", stamped[1]))
+    assert matches >= overlaps.MIN_MATCHES and not matrices
+
+
+def test_shelf_links_are_worked_out_again_by_a_newer_method(client, photo, monkeypatch):
+    pipeline = client.app.state.pipeline
+    assert pipeline.remaining_stages(photo["id"]) == []
+    monkeypatch.setattr(overlaps, "VERSION", "newer")
+    assert pipeline.remaining_stages(photo["id"]) == ["match"]
 
 
 def test_copies_are_counted_at_home_but_not_in_a_shop(client, photo):

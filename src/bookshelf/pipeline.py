@@ -313,13 +313,14 @@ class Pipeline:
         return [s for s in sightings_of(self.con, photo_id) if s not in tried and self.unsure(s)]
 
     def remaining_stages(self, photo_id: int) -> list[str]:
-        """What this photo still needs: work the app was closed during, or outlines from an older outliner."""
-        ran = {r["stage"] for r in self.con.execute("SELECT DISTINCT stage FROM model_run WHERE photo_id = ?", (photo_id,))}
-        found = self.con.execute("SELECT model_version FROM model_run WHERE photo_id = ? AND stage = 'find' ORDER BY id DESC "
-                                 "LIMIT 1", (photo_id,)).fetchone()
-        if not found or found["model_version"] != self.outliner.version():
-            return [s for s in STAGES if s != "match" or s not in ran]
-        match = [] if "match" in ran else ["match"]
+        """What this photo still needs: work the app was closed during, or outlines or shelf links from an older method."""
+        def up_to_date(stage, version):
+            last = self.con.execute("SELECT model_version FROM model_run WHERE photo_id = ? AND stage = ? ORDER BY id DESC "
+                                    "LIMIT 1", (photo_id, stage)).fetchone()
+            return bool(last and last["model_version"] == version)
+        match = [] if up_to_date("match", overlaps.VERSION) else ["match"]
+        if not up_to_date("find", self.outliner.version()):
+            return [s for s in STAGES if s != "match" or match]
         if self.unread(photo_id):
             return [*match, "read", "identify"]
         return [*match, "identify"] if self.unidentified(photo_id) else match
@@ -412,7 +413,7 @@ class Pipeline:
                          raw_score=book["score"], model_run_id=run)
 
     def match(self, photo_id: int) -> None:
-        """Look for earlier photos of the same shelf. Pictures never change, so each pair is compared once."""
+        """Look for earlier photos of the same shelf. Pictures never change, so each pair is compared once per version."""
         started = time.monotonic()
         def photo(row_id):
             return self.con.execute("SELECT id, width, height FROM photo WHERE id = ?", (row_id,)).fetchone()

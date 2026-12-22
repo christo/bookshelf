@@ -1,6 +1,6 @@
 """Line up photos of the same shelf, and find the same book in each of them.
 
-Two photos show the same shelf when many small details line up under one shift, turn and change of size.
+Two photos show the same shelf when small details in many places line up under one shift, turn and change of size.
 Outlines are then carried from one photo to the other: books that land on each other are the same copy.
 """
 
@@ -13,12 +13,14 @@ import numpy as np
 from . import photos
 from .outline import area, shared_area
 
-NAME, VERSION = "sift", "layers-1"
+NAME, VERSION = "sift", "spread-1"  # a new version compares all photos again
 LONG_SIDE, MAX_FEATURES = 2000, 8000
 CLEAR_WINNER = 0.8  # a detail counts only if its best match is this much closer than the next
 MAX_ERROR = 25  # pixels; books stand at different depths, so a shelf never lines up exactly
-MIN_MATCHES = 60  # unrelated photos reached 46 when this was chosen
+MIN_MATCHES = 30
+MIN_SPOTS, SPOT_SIZE = 12, 50  # places the matches must be spread over; unrelated photos sharing a logo reached 9, real links 17
 LOOSE_ERROR, CLOSE_ERROR = 60, 8  # pixels, for refining an alignment already found
+MIN_ANGLE_MATCHES = 60
 MIN_SLANT_MATCHES = 12
 MAX_LAYERS, MIN_LAYER_MATCHES, LAYER_DRIFT = 3, 15, 0.12  # further shelves must line up nearly as the first did
 MIN_SCALE, MAX_SCALE, MAX_TURN = 0.4, 2.5, 30
@@ -60,7 +62,7 @@ def align(a: Path, b: Path) -> tuple[list[np.ndarray], int]:
     end = to_points[[m.trainIdx for m in best.values()]].reshape(-1, 2)
     first, agree = shift_turn_scale(start, end)
     matches = int(agree.sum())
-    if matches < MIN_MATCHES:
+    if matches < MIN_MATCHES or min(spots(start[agree]), spots(end[agree])) < MIN_SPOTS:
         return [], matches
     layers = [refined(first, start, end)]
     while len(layers) < MAX_LAYERS:
@@ -72,6 +74,11 @@ def align(a: Path, b: Path) -> tuple[list[np.ndarray], int]:
             break
         layers.append(refined(layer, start, end))
     return layers, matches
+
+
+def spots(points: np.ndarray) -> int:
+    """How many separate places points fall in. A publisher's logo gives many matches, but all in one place."""
+    return len(np.unique(points // SPOT_SIZE, axis=0))
 
 
 def shift_turn_scale(start: np.ndarray, end: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -93,9 +100,9 @@ def refined(matrix: np.ndarray, start: np.ndarray, end: np.ndarray) -> np.ndarra
     """Allow for the camera's angle too, if enough details near the first alignment agree closely on it."""
     near = np.linalg.norm(carry(start, matrix) - end, axis=1) < LOOSE_ERROR
     start, end = start[near], end[near]
-    if len(start) >= MIN_MATCHES:
+    if len(start) >= MIN_ANGLE_MATCHES:
         better, agree = cv2.findHomography(start, end, cv2.RANSAC, CLOSE_ERROR)
-        if better is not None and agree.sum() >= MIN_MATCHES:
+        if better is not None and agree.sum() >= MIN_ANGLE_MATCHES:
             return better
     if len(start) >= MIN_SLANT_MATCHES:
         better, agree = cv2.estimateAffine2D(start, end, method=cv2.RANSAC, ransacReprojThreshold=CLOSE_ERROR, maxIters=10000)

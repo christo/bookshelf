@@ -11,10 +11,11 @@ The milestones are in [SPEC.md](SPEC.md). This list is for smaller things found 
 
 ## Later
 
-- [ ] With no author read, a common title can match someone else's book
+- [ ] With no author read, a very general title can match someone else's book. Rare: 2 doubtful of 25 such matches
 - [ ] Google Books: add a key, check with real replies, then look up unmatched books again
 - [ ] Google Books: also cross-check titles Open Library already matched, as a second opinion
-- [ ] Missed links between photos of one shelf that overlap only a little
+- [/] Missed links between photos of one shelf that overlap only a little
+- [ ] Missed links where one photo shows only the tops of the books and the other only their feet
 - [ ] Look-alike thin spines are sometimes paired with the book next door in overlapping photos
 - [ ] Two thin books are sometimes outlined as one
 - [ ] Places with the same rough name share one type, and cannot be told apart without coordinates
