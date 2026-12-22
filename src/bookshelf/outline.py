@@ -14,7 +14,7 @@ from .setup import folder
 
 FINDER, TRACER = "rf-detr", "sam2.1"
 NAME = f"{FINDER}+{TRACER}"
-METHOD = "trace-then-choose-3"  # change when better outlines are worth redoing old photos for
+METHOD = "trace-then-choose-4"  # change when better outlines are worth redoing old photos for
 BOOK_CLASS = 84
 CANVAS, RING_TOLERANCE, MIN_RING_AREA = 1000, 2, 20  # on the 0-1000 scale outlines use
 # Measuring blur. Sizes are in pixels of a copy this long.
@@ -257,9 +257,10 @@ def like_neighbour(book: dict, others: list[dict]) -> bool:
 
 
 def distinct(books: list[dict], min_support: float) -> list[dict]:
-    """One outline per book, best first. Faint ones count only where they fit in beside clear ones."""
+    """One outline per book, best first. Faint ones count only where they fit in beside clear ones, and halves of a
+    split outline only where they do not push out a book found by itself."""
     final: list[dict] = []
-    for book in sorted(books, key=lambda b: (b["score"] >= min_support, b["traced"], b["score"]), reverse=True):
+    for book in sorted(books, key=lambda b: (b["score"] >= min_support, not b.get("half"), b["traced"], b["score"]), reverse=True):
         if (all(shared_area(book["quad"], f["quad"]) < MOSTLY_COVERED * min(area(book["quad"]), area(f["quad"]))
                 for f in final)
                 and (book["score"] >= min_support or book["traced"] and like_neighbour(book, final))):
@@ -386,10 +387,13 @@ class Outliner:
                     strip = leftover(part["quad"], whole["quad"])
                     if strip is not None:
                         tile = close_up(whole["quad"], *image.size)
-                        pairs.append((whole, [{"quad": quad, "score": whole["score"], "tile": tile, "traced": False}
-                                              for quad in (part["quad"], strip)]))
-        self._trace(image, [half for _, halves in pairs for half in halves])
-        return [half for whole, halves in pairs if self._make_up(halves, whole) for half in halves]
+                        pairs.append((whole, part, [{"quad": quad, "score": whole["score"], "tile": tile, "traced": False, "half": True}
+                                                    for quad in (part["quad"], strip)]))
+        self._trace(image, [half for *_, halves in pairs for half in halves])
+        split = [(part, halves) for whole, part, halves in pairs if self._make_up(halves, whole)]
+        for part, _ in split:
+            part["half"] = True  # traced again as one of the halves
+        return [half for _, halves in split for half in halves]
 
     @staticmethod
     def _make_up(halves: list[dict], whole: dict) -> bool:

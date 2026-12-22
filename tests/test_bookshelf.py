@@ -539,6 +539,9 @@ def test_two_thin_books_found_as_one_are_split_only_if_both_can_be_traced(monkey
     monkeypatch.setattr(outliner, "_trace", lambda _, books: [b.update(traced=True) for b in books])
     split = distinct(whole_books([pair, one, *outliner._missed_beside(image, [pair, one])]), 0.3)
     assert sorted(b["quad"][:, 0].min().round() for b in split) == [400, 450]
+    loose = found(box(300, 100, 430, 900), 0.5)  # a neighbour outlined too wide
+    kept = distinct([loose, one | {"score": 0.6}, *outliner._missed_beside(image, [pair, one])], 0.3)
+    assert sorted(b["quad"][:, 0].min().round() for b in kept) == [300, 450]
     monkeypatch.setattr(outliner, "_trace", lambda _, books: [b.update(quad=pair["quad"], traced=True) for b in books])
     assert outliner._missed_beside(image, [pair, one]) == []
 

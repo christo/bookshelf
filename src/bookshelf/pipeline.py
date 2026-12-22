@@ -506,7 +506,7 @@ class Pipeline:
         if searchable(title) and all(score < GOOD_MATCH for _, score in candidates):
             candidates.append(({"work_id": save_as_read(self.con, title, author)},
                                AS_READ_SCORE if author else AS_READ_NO_AUTHOR_SCORE))
-        for value, score in candidates or [({belief.OTHER: True}, UNMATCHED_SCORE if title else NO_TITLE_SCORE)]:
+        for value, score in candidates or [({belief.OTHER: True}, UNMATCHED_SCORE if searchable(title) else NO_TITLE_SCORE)]:
             evidence_id = add_evidence(self.con, sighting_id, "work", value, source, raw_score=score, model_run_id=run)
             db.insert(self.con, "evidence_link", evidence_id=evidence_id, based_on_evidence_id=text_id)
         belief.revise(self.con, sighting_id)
