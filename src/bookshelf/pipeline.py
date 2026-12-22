@@ -22,6 +22,7 @@ from .llama import Runner
 from .openlibrary import (
     GOOD_MATCH,
     OpenLibrary,
+    is_publisher,
     save_as_read,
     save_work,
     searchable,
@@ -49,7 +50,7 @@ MIN_OUTLINE_AREA = 20
 MAX_TEXT = 200
 
 READ_PROMPT_VERSION = "read-2"
-MATCHING = "+match-2"  # change when better matching is worth looking up unsure books again
+MATCHING = "+match-3"  # change when better matching is worth looking up unsure books again
 READ_PROMPT = (
     "This crop shows the spine or cover of one book, magazine or other publication, possibly with slivers of its "
     "neighbours. Transcribe only the main one. "
@@ -284,7 +285,7 @@ class Pipeline:
         return overlap(outline_of(self.con, sighting_id, since), outline_of(self.con, sighting_id)) < BARELY_MOVED
 
     def unidentified(self, photo_id: int) -> list[int]:
-        """Books with no belief, read since the last one, or left unsure by an older way of matching."""
+        """Books with no belief, read since the last one, or left unsure by an older way of matching or a failed lookup."""
         def waiting(sighting_id):
             known, read = self.con.execute(
                 "SELECT (SELECT MAX(created_at) FROM belief WHERE subject_type = 'sighting' AND subject_id = :s), (SELECT "
@@ -292,9 +293,9 @@ class Pipeline:
                 {"s": sighting_id}).fetchone()
             if known is None or (read is not None and known < read):
                 return True
-            last = self.con.execute("SELECT model_version FROM model_run WHERE sighting_id = ? AND stage = 'identify' "
+            last = self.con.execute("SELECT model_version, error FROM model_run WHERE sighting_id = ? AND stage = 'identify' "
                                     "ORDER BY id DESC LIMIT 1", (sighting_id,)).fetchone()
-            return bool(last and not last["model_version"].endswith(MATCHING) and self.unsure(sighting_id))
+            return bool(last and (last["error"] or not last["model_version"].endswith(MATCHING)) and self.unsure(sighting_id))
         return [s for s in sightings_of(self.con, photo_id) if waiting(s)]
 
     def unsure(self, sighting_id: int) -> bool:
@@ -485,7 +486,7 @@ class Pipeline:
             belief.revise(self.con, sighting_id)
             return
         text_id, seen = read
-        author = seen["author"].strip()
+        author = "" if is_publisher(seen["author"]) else seen["author"].strip()
         title = title_beside_author(seen["title"].strip(), author, seen["text"])
         started, version = time.monotonic(), self.runner.version(model) + MATCHING
         fields = {"method": "catalogue search", "photo_id": photo_id, "sighting_id": sighting_id}

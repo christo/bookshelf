@@ -1,5 +1,6 @@
 """Look up works and editions in Open Library, then Google Books. Only text and ISBNs are sent."""
 
+import itertools
 import json
 import logging
 import re
@@ -32,6 +33,13 @@ FORMAT_WORDS = re.compile(
 GOOGLE_PAUSE_S = 3600
 TIMEOUT_S = 25
 MIN_NAME_LENGTH = 2
+COMMON_WORDS = {"the", "and", "for", "with", "from"}  # too common to search for by themselves
+MIN_LOOSE_WORDS = 3
+# Logos sometimes read as the author. Leaves out those that are also surnames, such as Harper and Scribner.
+PUBLISHERS = ("allen & unwin", "bantam", "bloomsbury", "corgi", "doubleday", "ebury press", "faber & faber", "flamingo",
+              "granada", "hachette", "harpercollins", "hodder & stoughton", "macmillan", "milkweed editions", "mit press", "o'reilly",
+              "oxford", "oxford university press", "paladin", "panther", "penguin", "penguin books", "penguin classics",
+              "picador", "puffin", "random house", "simon & schuster", "vintage")
 PUBLISHER_WORDS = {"house", "press", "books"}  # not taken as an author's surname
 NOT_FOUND = "null"
 GOOD_MATCH = 0.8
@@ -77,10 +85,13 @@ def name_score(read: str, name: str) -> float:
         return max(1.0 if 1 in (len(word), len(s)) and s[0] == word[0] else fuzz.ratio(word, s) / 100 for s in seen)
     surname = max(fuzz.ratio(known[-1], s) / 100 for s in seen)
     given = max(map(best, known[:-1]), default=SURNAME_ONLY)
+    first = max((fuzz.ratio(k, s) / 100 for k in known[:-1] for s in seen if len(s) > 1), default=0.0)
     if len(seen) == 1:
-        return max(surname, given * FIRST_NAME_ONLY) if surname < SAME_WORD else surname
+        return max(surname, first * FIRST_NAME_ONLY) if surname < SAME_WORD else surname
     score = SURNAME_SHARE * surname + (1 - SURNAME_SHARE) * given
-    return score if given >= SAME_NAME else score * OTHER_AUTHOR_FACTOR
+    # A matching initial does not make up for another surname, but a first name in full may: surnames are misread.
+    same = given >= SAME_NAME and (surname >= SAME_NAME or first >= SAME_WORD)
+    return score if same else score * OTHER_AUTHOR_FACTOR
 
 
 def author_score(read: str, names: list[str]) -> float:
@@ -91,10 +102,21 @@ def author_score(read: str, names: list[str]) -> float:
     return max(name_score(read, n) for n in names)
 
 
+def is_publisher(name: str) -> bool:
+    return any(ratio(name, publisher) >= SAME_WORD for publisher in PUBLISHERS)
+
+
 def shared_words(title: str, other: str) -> float:
-    """The share of words in a title that also appear, roughly, in another: 'Executive Power' is not 'Executive Orders'."""
+    """The share of words in a title that also appear, roughly, in another: 'Executive Power' is not 'Executive Orders'.
+    A word may be split in two in either: 'motor cycle' is 'motorcycle'."""
     seen, known = (utils.default_process(t).split() for t in (title, other))
-    return sum(any(fuzz.ratio(s, k) / 100 >= SAME_WORD for k in known) for s in seen) / max(len(seen), 1)
+
+    def found(word, among):
+        return any(fuzz.ratio(word, a) / 100 >= SAME_WORD for a in among)
+    joined = [a + b for a, b in itertools.pairwise(known)]
+    count = sum(found(word, known + joined) or any(found("".join(seen[j:j + 2]), known) and len(seen[j:j + 2]) == 2
+                                                   for j in (i - 1, i) if j >= 0) for i, word in enumerate(seen))
+    return count / max(len(seen), 1)
 
 
 def similarity(title: str, author: str, doc: dict) -> float:
@@ -281,6 +303,9 @@ class OpenLibrary(Catalogue):
         tries += [{"title": short}, {"q": f"{bare(title)} {author}".strip()}]
         if len(words) > 1 or (words and author):
             tries.append({"q": f"title:({fuzzy})" + (f" author:({surname}~)" if len(surname) >= MIN_FUZZY_LENGTH else "")})
+        telling = [w for w in utils.default_process(short).split() if len(w) >= MIN_TITLE_LENGTH and w not in COMMON_WORDS]
+        if len(telling) >= MIN_LOOSE_WORDS:  # any of the words, for when one was misread or split in two
+            tries.append({"q": f"title:({' OR '.join(telling)})"})
         return tries
 
     def editions(self, work_key: str) -> list[dict]:

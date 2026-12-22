@@ -20,6 +20,7 @@ from bookshelf.openlibrary import (
     GOOD_MATCH,
     GoogleBooks,
     OpenLibrary,
+    is_publisher,
     merged,
     save_work,
     similarity,
@@ -540,6 +541,20 @@ def test_two_thin_books_found_as_one_are_split_only_if_both_can_be_traced(monkey
     assert sorted(b["quad"][:, 0].min().round() for b in split) == [400, 450]
     monkeypatch.setattr(outliner, "_trace", lambda _, books: [b.update(quad=pair["quad"], traced=True) for b in books])
     assert outliner._missed_beside(image, [pair, one]) == []
+
+
+def test_a_word_split_in_two_and_a_logo_read_as_the_author_do_not_hide_a_book(client):
+    library = client.app.state.pipeline.library
+    bird = {"key": "/works/OL9W", "title": "To Kill a Mockingbird", "author_name": ["Harper Lee"]}
+    library._get = lambda path, **params: {"docs": [bird] if " OR " in params.get("q", "") else []}
+    title = "TO KILL A MOCKING BIRD"
+    best, = library.search(title)
+    assert best["title"] == bird["title"] and best["score"] > GOOD_MATCH
+    assert similarity("Deep Water", "Ernest", {"title": "Deep Water", "author_name": ["M. E. Foster"]}) < 0.7
+    assert similarity("Deep Water", "Bill Dunn", {"title": "Deep Water", "author_name": ["B.D Foster"]}) < 0.7
+    assert similarity("Deep Water", "Margaret Simpson", {"title": "Deep Water", "author_name": ["Margaret Winterbourne"]}) > GOOD_MATCH
+    assert is_publisher("CORG") and not is_publisher("Harper Lee")
+    assert " OR " not in library.attempts("Dune Messiah", "")[-1].get("q", "")
 
 
 def test_repeated_characters_are_not_a_title(client, photo):
