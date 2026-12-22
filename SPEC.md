@@ -49,7 +49,7 @@ Identity can stop at any level: a book → a work → likely editions → one ed
 
 Each stage has a fixed input and output, so any method can be swapped without touching the others. Each stage can be rerun alone from stored results.
 
-1. **Import.** Hash and store the original. Fill in time and location from the file or device where available. Leave them unknown otherwise, and let the user edit both at any time.
+1. **Import.** Hash and store the original. Fill in time and location from the file or device where available. Otherwise default to the current time and location, marked as such, or leave the location unknown if it isn’t available. Let the user edit both at any time.
 2. **Describe the scene.** Guess the type of place (home, street library, bookshop, public library, unknown) and whether the photo shows shelves, a stack or single books.
 3. **Find books.** Return an outline, orientation and reading order for each spine or cover, including unreadable ones.
 4. **Read.** Extract text, and separately note publisher logo, colours, typography, series design, stickers and wear.
@@ -77,8 +77,8 @@ Time and location are part of the first version, alongside photos and books. Tog
 
 **On every photo**
 
-- **Time taken:** value, precision (exact, day, month, year or unknown) and source. Upload time is stored separately and never substituted for it.
-- **Location:** coordinates, accuracy in metres, an optional place name and source. Any of these can be unknown.
+- **Time taken:** value, precision (exact, day, month, year or unknown) and source. Upload time is also stored separately. If the file has no time, the upload time is used as an editable default, with its source marked as assumed.
+- **Location:** coordinates, accuracy in metres, an optional place name and source. Any of these can be unknown. If the file has no location, the device’s current location is used as an editable default where the browser allows it.
 - **Editable:** the user can add, change or clear either one. The original value stays in the history.
 - **Never required:** a photo with neither is processed normally. Denying location permission blocks nothing.
 
