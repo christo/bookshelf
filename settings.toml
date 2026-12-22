@@ -1,13 +1,14 @@
-operator = "Christo"
+# Settings for one computer go in settings.local.toml, which git ignores. It overrides this file.
+operator = "Operator"
 data_dir = "data"
 default_model = "qwen3.5-4b"
 
 [server]
-# "0.0.0.0" lets anyone on the same network open the app, with no login. "127.0.0.1" limits it to this laptop.
-host = "0.0.0.0"
+# "127.0.0.1" limits the app to this computer. "0.0.0.0" lets anyone on the same network open it, with no login.
+host = "127.0.0.1"
 port = 8765
 # Names this app answers to. ".ts.net" covers private access through `tailscale serve`.
-allowed_hosts = ["127.0.0.1", "localhost", "fog.local", "*.ts.net"]
+allowed_hosts = ["127.0.0.1", "localhost", "*.local", "*.ts.net"]
 
 [runner]
 command = "llama-server"
@@ -41,15 +42,48 @@ min_interval_s = 1.0
 parallel = 6
 max_candidates = 5
 
+# Models are not in git. `uv run bookshelf setup` downloads the ones marked required into models/<name>/,
+# and `uv run bookshelf setup <name>` fetches any other. Each file is checked against its sha256.
+
 [models."qwen3.5-4b"]
-file = "models/Qwen3.5-4B-Q4_K_M.gguf"
-sha256 = "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
-projector = "models/Qwen3.5-4B-mmproj-F16.gguf"
-projector_sha256 = "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864"
-# Source: huggingface.co/unsloth/Qwen3.5-4B-GGUF at e87f176479d0855a907a41277aca2f8ee7a09523, Apache-2.0
+required = true
+repo = "unsloth/Qwen3.5-4B-GGUF"
+revision = "e87f176479d0855a907a41277aca2f8ee7a09523"
+licence = "Apache-2.0"
+file = "Qwen3.5-4B-Q4_K_M.gguf"
+projector = "mmproj-F16.gguf"
+[models."qwen3.5-4b".files]
+"Qwen3.5-4B-Q4_K_M.gguf" = "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+"mmproj-F16.gguf" = "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864"
 
 [models."qwen3.5-9b"]
-file = "~/.cache/huggingface/hub/models--unsloth--Qwen3.5-9B-GGUF/snapshots/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q8_0.gguf"
-sha256 = "809626574d0cb43d4becfa56169980da2bb448f2299270f7be443cb89d0a6ae4"
-projector = "~/.cache/huggingface/hub/models--unsloth--Qwen3.5-9B-GGUF/snapshots/3885219b6810b007914f3a7950a8d1b469d598a5/mmproj-F16.gguf"
-projector_sha256 = "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f"
+required = false
+repo = "unsloth/Qwen3.5-9B-GGUF"
+revision = "3885219b6810b007914f3a7950a8d1b469d598a5"
+licence = "Apache-2.0"
+file = "Qwen3.5-9B-Q8_0.gguf"
+projector = "mmproj-F16.gguf"
+[models."qwen3.5-9b".files]
+"Qwen3.5-9B-Q8_0.gguf" = "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f"
+"mmproj-F16.gguf" = "809626574d0cb43d4becfa56169980da2bb448f2299270f7be443cb89d0a6ae4"
+
+[outliners."rf-detr"]
+required = true
+repo = "Roboflow/rf-detr-seg-medium"
+revision = "f9bac6edd3c55fb39f765c3425464dccfde0d503"
+licence = "Apache-2.0"
+[outliners."rf-detr".files]
+"config.json" = "06ec0a120caa83a73847f966cc0ac20b4faaf063a4876f830fc353d7dd561f4e"
+"model.safetensors" = "0b1656792d51e2ecfaa49434248c0093bac883f9b75723e04a1ba23f45666d64"
+"preprocessor_config.json" = "54287bdd487c98a439f9c8c8039b69544dce6fc1735dca50ca4de4d5bbf27382"
+
+[outliners."sam2.1"]
+required = true
+repo = "facebook/sam2.1-hiera-small"
+revision = "ee5bba1d82bb8749febdf90f45e84b687142ba03"
+licence = "Apache-2.0"
+[outliners."sam2.1".files]
+"config.json" = "97ff9f65b76d107acda4247885f0a5555d0048850ae3c5f97183df289aaecde9"
+"model.safetensors" = "0a4067b11ce1e23d5229203f11c718a823060d15a4b23fa2372a7d4b77cbbc60"
+"preprocessor_config.json" = "6ebf229ee259368ce4a8d4f2fe893a72b053023710853e257253939e601f583d"
+"processor_config.json" = "f8a68e865cfad115c1c2763f3d93eca7b1c622da06da2a9273eb437fb2389b6d"

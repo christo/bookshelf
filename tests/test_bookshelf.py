@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import sqlite3
@@ -12,9 +13,10 @@ from fastapi.testclient import TestClient
 from PIL import ExifTags, Image
 
 from bookshelf import belief, db
-from bookshelf.__main__ import load_settings
 from bookshelf.openlibrary import OpenLibrary, save_work, valid_isbn
 from bookshelf.pipeline import Job, from_tile, parse_books, tiles, without_cut_offs
+from bookshelf.settings import load_settings as load_any_settings
+from bookshelf.setup import fetch, setup
 from bookshelf.web import create_app
 
 ROOT = Path(__file__).parents[1]
@@ -24,6 +26,10 @@ DUNE = {"key": "/works/OL1W", "title": "Dune", "author_name": ["Frank Herbert"],
 MESSIAH = {"key": "/works/OL2W", "title": "Dune Messiah", "author_name": ["Frank Herbert"], "first_publish_year": 1969}
 READ = {"is_book": True, "text": "DUNE Herbert", "title": "Dune", "author": "Frank Herbert", "publisher": "",
         "design": "", "confidence": 0.99}
+
+
+def load_settings(root):
+    return load_any_settings(root, local=False)
 
 
 class FakeRunner:
@@ -302,3 +308,22 @@ def test_time_and_place_in_the_file_beat_the_current_ones(client):
     assert (photo["time"]["taken_at"], photo["time"]["source"]) == ("2020-01-02T03:04:05", "file")
     assert (photo["location"]["latitude"], photo["location"]["longitude"]) == (-33.5, 151)
     assert client.post("/api/photos", files={"file": png("white")}).json()["needs_location"] is True
+
+
+def test_local_settings_override_shared_ones(tmp_path):
+    (tmp_path / "settings.toml").write_text('operator = "A"\n[server]\nhost = "x"\nport = 1\n')
+    (tmp_path / "settings.local.toml").write_text('[server]\nhost = "y"\n')
+    assert load_any_settings(tmp_path) == {"operator": "A", "server": {"host": "y", "port": 1}}
+
+
+def test_setup_checks_downloads(tmp_path, monkeypatch):
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=b"model"))
+    monkeypatch.setattr(httpx, "stream", lambda *a, follow_redirects, timeout: httpx.Client(transport=transport).stream(*a))
+    good = hashlib.sha256(b"model").hexdigest()
+    model = {"required": True, "repo": "a/b", "revision": "1", "licence": "MIT", "files": {"m.bin": good}}
+    settings = load_settings(ROOT) | {"models": {"m": model}, "outliners": {}}
+    setup(settings, tmp_path, [])
+    assert (tmp_path / "models/m/m.bin").read_bytes() == b"model"
+    with pytest.raises(SystemExit):
+        fetch("https://x/y", tmp_path / "bad.bin", "0" * 64)
+    assert not list(tmp_path.glob("bad*"))

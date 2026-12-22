@@ -9,6 +9,8 @@ from pathlib import Path
 
 import httpx
 
+from .setup import folder
+
 LOCAL = "127.0.0.1"
 REQUEST_TIMEOUT_S = 300
 MIN_IMAGE_TOKENS = 1024
@@ -30,15 +32,14 @@ class Runner:
         self.lock = threading.Lock()
         atexit.register(self.stop)
 
-    def path(self, value: str) -> Path:
-        return self.root / Path(value).expanduser()
+    def path(self, name: str, part: str) -> Path:
+        return folder(self.root, name) / self.models[name][part]
 
     def available(self, name: str) -> bool:
-        model = self.models[name]
-        return self.path(model["file"]).exists() and self.path(model["projector"]).exists()
+        return self.path(name, "file").exists() and self.path(name, "projector").exists()
 
     def version(self, name: str) -> str:
-        return f"{self.models[name]['sha256']}+{self.models[name]['projector_sha256']}"
+        return "+".join(self.models[name]["files"].values())
 
     def stop(self) -> None:
         if self.process and self.process.poll() is None:
@@ -55,11 +56,11 @@ class Runner:
                 return
             self.stop()
             if not self.available(name):
-                raise ModelUnavailable(f"{name}: model files not found, see settings.toml")
+                raise ModelUnavailable(f"{name}: model files are missing. Run: uv run bookshelf setup {name}")
             slots = self.config["parallel"]
             command = [
-                self.config["command"], "-m", str(self.path(self.models[name]["file"])),
-                "--mmproj", str(self.path(self.models[name]["projector"])),
+                self.config["command"], "-m", str(self.path(name, "file")),
+                "--mmproj", str(self.path(name, "projector")),
                 "--host", LOCAL, "--port", str(self.config["port"]), "-np", str(slots),
                 "-c", str(slots * self.config["context_per_slot"]), "-ngl", "99", "--jinja",
                 "--reasoning-budget", "0", "--image-min-tokens", str(MIN_IMAGE_TOKENS)]
