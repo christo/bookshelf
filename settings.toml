@@ -18,16 +18,9 @@ context_per_slot = 8192
 start_timeout_s = 120
 
 [find]
-image_long_side = 1920
-max_books = 100
-max_tokens = 5000
-# "Look closer" splits crowded photos into overlapping tiles.
-tiles_long_side = 3
-tiles_short_side = 2
-tile_margin = 0.12
-tile_image_long_side = 1280
-tile_max_books = 40
-tile_max_tokens = 1500
+# Look at the whole photo, then at overlapping squares this fraction of its long side.
+zooms = [1.0, 0.5, 0.33]
+min_score = 0.3
 
 [read]
 image_long_side = 1024

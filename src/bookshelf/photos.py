@@ -1,5 +1,6 @@
 """Store originals by hash, and read the time and place a camera recorded."""
 
+import functools
 import hashlib
 import io
 from datetime import datetime
@@ -10,7 +11,7 @@ from pillow_heif import register_heif_opener
 
 register_heif_opener()
 JPEG_QUALITY = 92
-CROP_MARGIN = 0.01
+MAX_ENLARGE = 2
 OUTLINE_SCALE = 1000
 
 
@@ -29,6 +30,7 @@ def file_path(root: Path, digest: str) -> Path:
     return root / digest[:2] / digest
 
 
+@functools.lru_cache(maxsize=2)
 def upright(path: Path) -> Image.Image:
     with Image.open(path) as im:
         return ImageOps.exif_transpose(im).convert("RGB")
@@ -43,12 +45,11 @@ def jpeg(im: Image.Image, long_side: int) -> bytes:
     return buffer.getvalue()
 
 
-def crop(im: Image.Image, outline: list[float]) -> Image.Image:
-    """Outline is [x1, y1, x2, y2] on a 0-1000 scale."""
-    x1, y1, x2, y2 = (v / OUTLINE_SCALE for v in outline)
-    return im.crop((
-        int(max(0, x1 - CROP_MARGIN) * im.width), int(max(0, y1 - CROP_MARGIN) * im.height),
-        max(1, int(min(1, x2 + CROP_MARGIN) * im.width)), max(1, int(min(1, y2 + CROP_MARGIN) * im.height))))
+def region(im: Image.Image, box: tuple[float, float, float, float], long_side: int) -> bytes:
+    """Part of a photo, given as left, top, right, bottom on a 0-1000 scale. Beyond the edges is black."""
+    left, top, right, bottom = (round(v / OUTLINE_SCALE * size) for v, size in zip(box, im.size * 2, strict=True))
+    part = im.crop((left, top, max(right, left + 1), max(bottom, top + 1)))
+    return jpeg(part, min(long_side, max(part.size) * MAX_ENLARGE))
 
 
 def _degrees(parts, ref: str) -> float:

@@ -21,11 +21,23 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import belief, db, photos
 from .openlibrary import save_edition, save_work, valid_isbn
-from .pipeline import STAGES, Job, Pipeline, add_evidence, add_sighting, outline_of, sightings_of, usable
+from .outline import reading_order
+from .pipeline import (
+    STAGES,
+    Job,
+    Pipeline,
+    add_evidence,
+    add_sighting,
+    outline_of,
+    sightings_of,
+    usable,
+)
 
 DATABASE = "bookshelf.sqlite"
 VIEW_LONG_SIDE = 2000
 THUMB_LONG_SIDE = 400
+REGION_LONG_SIDE = 1600
+REGION_LIMIT = 3000  # editing near an edge shows a little beyond the photo
 MAX_UPLOAD_BYTES = 60 * 1024 * 1024
 # Browsers cannot send this header across sites without permission, which blocks forged requests.
 APP_HEADER = "x-bookshelf"
@@ -53,11 +65,10 @@ class RunRequest(BaseModel):
     model: str
     stages: list[Literal["find", "read", "identify"]] = list(STAGES)
     sighting_id: int | None = None
-    closer: bool = False
 
 
 class Outline(BaseModel):
-    box: list[int] = Field(min_length=4, max_length=4)
+    quad: list[tuple[float, float]] = Field(min_length=4, max_length=4)
 
 
 class Verdict(BaseModel):
@@ -83,6 +94,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     pipeline = Pipeline(con, settings, root)
     worker = ThreadPoolExecutor(1)
     jobs: dict[int, Job] = {}
+    book_jobs: dict[int, Job] = {}
     numbers = itertools.count()
     write_lock = threading.Lock()
 
@@ -123,25 +135,26 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     def start(photo_id: int, request: RunRequest, resume: bool = False) -> None:
         if request.model not in settings["models"]:
             raise HTTPException(httpx.codes.BAD_REQUEST, "Unknown model")
-        if photo_id in jobs and jobs[photo_id].active:
-            raise HTTPException(httpx.codes.CONFLICT, "This photo is already being processed")
-        job = jobs[photo_id] = Job(request.stages, next(numbers))
+        queue, key = (book_jobs, request.sighting_id) if request.sighting_id else (jobs, photo_id)
+        if key in queue and queue[key].active:
+            raise HTTPException(httpx.codes.CONFLICT, "Already being processed")
+        job = queue[key] = Job(request.stages, next(numbers))
 
         def work():
             try:
                 pipeline.run(photo_id, request.model, request.stages,
-                             [request.sighting_id] if request.sighting_id else None, request.closer, resume, job.update)
+                             [request.sighting_id] if request.sighting_id else None, resume, job.update)
                 job.finish()
             except Exception as error:  # shown in the app: one bad run must not stop the queue
                 job.finish(str(error) or repr(error))
         worker.submit(work)
 
-    def describe_job(photo_id: int) -> dict | None:
-        job = jobs.get(photo_id)
+    def describe_job(queue: dict[int, Job], key: int) -> dict | None:
+        job = queue.get(key)
         return job and {
             "active": job.active, "stage": job.stage, "stages": job.stages, "done": job.done, "total": job.total,
             "error": job.error, "seconds_left": job.seconds_left(pipeline.pace) if job.active else None,
-            "ahead": sum(j.active and j.number < job.number for j in list(jobs.values()))}
+            "ahead": sum(j.active and j.number < job.number for j in [*jobs.values(), *book_jobs.values()])}
 
     def describe_photo(photo) -> dict:
         taken, where = db.latest(con, "photo_time", photo["id"]), db.latest(con, "photo_location", photo["id"])
@@ -149,7 +162,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         return dict(photo) | {
             "time": dict(taken), "location": dict(where) | {
                 "place_name": place["name"] if place else "", "place_type": place["type"] if place else "unknown"},
-            "book_count": len(sightings_of(con, photo["id"])), "job": describe_job(photo["id"])}
+            "book_count": len(sightings_of(con, photo["id"])), "job": describe_job(jobs, photo["id"])}
 
     def named(candidates: list[dict], table: str) -> list[dict]:
         for c in candidates:
@@ -163,7 +176,8 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     def describe_sighting(sighting_id: int) -> dict:
         text = con.execute("SELECT value FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND "
                            "type = 'text' ORDER BY id DESC LIMIT 1", (sighting_id,)).fetchone()
-        return {"id": sighting_id, "box": outline_of(con, sighting_id),
+        return {"id": sighting_id, "quad": outline_of(con, sighting_id),
+                "job": describe_job(book_jobs, sighting_id),
                 "read": json.loads(text["value"]) if text else None,
                 "is_book": next((c["p"] for c in belief.current(con, sighting_id, "is_book")
                                  if c["candidate"] == belief.YES), None),
@@ -207,7 +221,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     @app.get("/api/photos/{photo_id}")
     def get_photo(photo_id: int):
         return describe_photo(need("photo", photo_id)) | {
-            "books": [describe_sighting(s) for s in sightings_of(con, photo_id)],
+            "books": reading_order([describe_sighting(s) for s in sightings_of(con, photo_id)]),
             "time_history": rows("SELECT * FROM photo_time WHERE photo_id = ? ORDER BY id", photo_id),
             "location_history": rows("SELECT l.*, p.name AS place_name FROM photo_location l LEFT JOIN place p "
                                      "ON p.id = l.place_id WHERE photo_id = ? ORDER BY l.id", photo_id)}
@@ -259,14 +273,23 @@ def create_app(settings: dict, root: Path) -> FastAPI:
             cached.write_bytes(photos.jpeg(photos.upright(pipeline.photo_path(photo_id)), side))
         return FileResponse(cached, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 
+    @app.get("/api/photos/{photo_id}/region")
+    def region(photo_id: int, left: float, top: float, right: float, bottom: float):
+        need("photo", photo_id)
+        box = (left, top, right, bottom)
+        if not (all(abs(v) <= REGION_LIMIT for v in box) and left < right and top < bottom):
+            raise HTTPException(httpx.codes.BAD_REQUEST, "Not a usable region")
+        return Response(photos.region(photos.upright(pipeline.photo_path(photo_id)), box, REGION_LONG_SIDE),
+                        media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+
     @app.post("/api/photos/{photo_id}/sightings")
     def add_missed(photo_id: int, outline: Outline):
         need("photo", photo_id)
-        box = usable(outline.box)
-        if not box:
-            raise HTTPException(httpx.codes.BAD_REQUEST, "Outline is too small")
+        quad = usable(outline.quad)
+        if not quad:
+            raise HTTPException(httpx.codes.BAD_REQUEST, "Outline is too small or its corners cross")
         sighting_id = add_sighting(con, photo_id)
-        add_evidence(con, sighting_id, "outline", {"box": box}, db.OPERATOR, method="by eye")
+        add_evidence(con, sighting_id, "outline", {"quad": quad}, db.OPERATOR, method="by eye")
         belief.revise(con, sighting_id)
         return {"id": sighting_id}
 
@@ -296,17 +319,16 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     @app.get("/api/sightings/{sighting_id}/crop")
     def crop(sighting_id: int):
         sighting = need("sighting", sighting_id)
-        image = photos.upright(pipeline.photo_path(sighting["photo_id"]))
-        return Response(photos.jpeg(photos.crop(image, outline_of(con, sighting_id)),
-                                    settings["read"]["image_long_side"]), media_type="image/jpeg")
+        return Response(pipeline.crop(photos.upright(pipeline.photo_path(sighting["photo_id"])), sighting_id),
+                        media_type="image/jpeg")
 
     @app.post("/api/sightings/{sighting_id}/outline")
     def redraw(sighting_id: int, outline: Outline):
         need("sighting", sighting_id)
-        box = usable(outline.box)
-        if not box:
-            raise HTTPException(httpx.codes.BAD_REQUEST, "Outline is too small")
-        add_evidence(con, sighting_id, "outline", {"box": box}, db.OPERATOR, method="by eye", suggestion_visible=1)
+        quad = usable(outline.quad)
+        if not quad:
+            raise HTTPException(httpx.codes.BAD_REQUEST, "Outline is too small or its corners cross")
+        add_evidence(con, sighting_id, "outline", {"quad": quad}, db.OPERATOR, method="by eye", suggestion_visible=1)
         return {"ok": True}
 
     @app.post("/api/sightings/{sighting_id}/verdict")

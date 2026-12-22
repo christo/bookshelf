@@ -6,25 +6,23 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import cv2
 import httpx
+import numpy as np
+from PIL import Image
 
 from . import belief, db, photos
 from .llama import Runner
 from .openlibrary import OpenLibrary, save_work
+from .outline import NAME, Outliner, area, in_order, overlap, straighten
 
 STAGES = ("find", "read", "identify")
-SAME_OUTLINE_OVERLAP = 0.5
-CUT_OFF_SHARE = 0.7
-WHOLE = (0.0, 0.0, 1.0, 1.0)
+SAME_OUTLINE_OVERLAP = 0.35
+CROP_MARGIN = 0.02
 UNMATCHED_SCORE = 0.6
-MIN_OUTLINE_SIDE = 3
+MIN_OUTLINE_AREA = 20
 MAX_TEXT = 200
 
-FIND_PROMPT_VERSION = "find-1"
-FIND_PROMPT = (
-    "Find every book spine or book cover in this photo, left to right, then top to bottom. Include books too blurred "
-    "or small to read. Ignore objects that are not books. For each, give bbox_2d as [x1, y1, x2, y2] on a 0-1000 "
-    "scale. Return JSON.")
 READ_PROMPT_VERSION = "read-1"
 READ_PROMPT = (
     "This crop shows one book spine or cover, possibly with slivers of its neighbours. Transcribe only the main book. "
@@ -42,75 +40,35 @@ READ_SCHEMA = {"type": "object", "properties": {
     "required": ["is_book", "text", "title", "author", "publisher", "design", "confidence"]}
 
 
-def find_schema(limit: int) -> dict:
-    outline = {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4}
-    book = {"type": "object", "properties": {"bbox_2d": outline}, "required": ["bbox_2d"]}
-    return {"type": "object", "required": ["books"],
-            "properties": {"books": {"type": "array", "maxItems": limit, "items": book}}}
+def usable(quad: list[list[float]]) -> list[list[float]] | None:
+    """Tidy four corners on a 0-1000 scale, or None if they do not make a usable outline."""
+    points = [[round(min(photos.OUTLINE_SCALE, max(0, v)), 1) for v in point] for point in quad]
+    convex = cv2.isContourConvex(np.float32(in_order(points)))
+    return in_order(points) if convex and area(points) >= MIN_OUTLINE_AREA else None
 
 
-def parse_books(content: str) -> list[dict]:
-    """Parse the answer, keeping complete entries if it was cut short."""
-    try:
-        return json.loads(content)["books"]
-    except ValueError:
-        end = content.rfind("}")
-        return json.loads(content[: end + 1] + "]}")["books"] if end > 0 else []
-
-
-def overlap(a: list[float], b: list[float]) -> float:
-    width = min(a[2], b[2]) - max(a[0], b[0])
-    height = min(a[3], b[3]) - max(a[1], b[1])
-    if width <= 0 or height <= 0:
-        return 0.0
-    shared = width * height
-    return shared / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - shared)
-
-
-def tiles(landscape: bool, config: dict) -> list[tuple[float, float, float, float]]:
-    """Overlapping parts of a photo, as fractions of its width and height."""
-    long, short, margin = config["tiles_long_side"], config["tiles_short_side"], config["tile_margin"]
-    columns, rows = (long, short) if landscape else (short, long)
-    return [(max(0, (c - margin) / columns), max(0, (r - margin) / rows),
-             min(1, (c + 1 + margin) / columns), min(1, (r + 1 + margin) / rows))
-            for r in range(rows) for c in range(columns)]
-
-
-def from_tile(box: list[int], tile: tuple[float, float, float, float]) -> list[int]:
-    left, top, right, bottom = tile
-    return [round(left * photos.OUTLINE_SCALE + box[0] * (right - left)), round(top * photos.OUTLINE_SCALE + box[1] * (bottom - top)),
-            round(left * photos.OUTLINE_SCALE + box[2] * (right - left)), round(top * photos.OUTLINE_SCALE + box[3] * (bottom - top))]
-
-
-def mostly_inside(small: list[int], big: list[int]) -> bool:
-    width = min(small[2], big[2]) - max(small[0], big[0])
-    height = min(small[3], big[3]) - max(small[1], big[1])
-    return width > 0 and height > 0 and width * height >= CUT_OFF_SHARE * (small[2] - small[0]) * (small[3] - small[1])
-
-
-def without_cut_offs(boxes: list[list[int]]) -> list[list[int]]:
-    """Neighbouring tiles both see books on their border: keep the fullest outline of each, in reading order."""
-    kept: list[list[int]] = []
-    for box in sorted(boxes, key=lambda b: (b[0] - b[2]) * (b[3] - b[1])):
-        if not any(mostly_inside(box, k) for k in kept):
-            kept.append(box)
-    return [b for b in boxes if b in kept]
-
-
-def usable(box: list[int]) -> list[int] | None:
-    x1, y1, x2, y2 = (min(photos.OUTLINE_SCALE, max(0, v)) for v in box)
-    return [x1, y1, x2, y2] if x2 - x1 >= MIN_OUTLINE_SIDE and y2 - y1 >= MIN_OUTLINE_SIDE else None
-
-
-def outline_of(con: db.Database, sighting_id: int) -> list[float]:
-    """A person's latest outline wins; otherwise the latest model outline."""
+def outline_of(con: db.Database, sighting_id: int) -> list[list[float]]:
+    """Four corners. A person's latest outline wins; otherwise the latest model outline."""
     row = con.execute("SELECT value FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND "
                       "type = 'outline' ORDER BY model_run_id IS NULL DESC, id DESC LIMIT 1", (sighting_id,)).fetchone()
-    return json.loads(row["value"])["box"]
+    value = json.loads(row["value"])
+    if "quad" in value:
+        return value["quad"]
+    x1, y1, x2, y2 = value["box"]  # how outlines were stored before they could lean
+    return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+
+
+def all_sightings(con: db.Database, photo_id: int) -> list[int]:
+    return [r["id"] for r in con.execute("SELECT id FROM sighting WHERE photo_id = ? ORDER BY id", (photo_id,))]
 
 
 def sightings_of(con: db.Database, photo_id: int) -> list[int]:
-    return [r["id"] for r in con.execute("SELECT id FROM sighting WHERE photo_id = ? ORDER BY id", (photo_id,))]
+    """Books outlined by the latest run, plus any a person has touched. Older outlines stay stored but are not shown."""
+    return [r["id"] for r in con.execute(
+        "SELECT id FROM sighting s WHERE photo_id = ? AND EXISTS (SELECT 1 FROM evidence e WHERE "
+        "e.subject_type = 'sighting' AND e.subject_id = s.id AND (e.model_run_id IS NULL OR (e.type = 'outline' AND "
+        "e.model_run_id = (SELECT MAX(id) FROM model_run WHERE photo_id = s.photo_id AND stage = 'find')))) ORDER BY id",
+        (photo_id,))]
 
 
 def add_sighting(con: db.Database, photo_id: int) -> int:
@@ -168,6 +126,7 @@ class Pipeline:
         self.originals = root / settings["data_dir"] / "originals"
         self.crops = root / settings["data_dir"] / "crops"
         self.runner = Runner(settings, root)
+        self.outliner = Outliner(settings, root)
         self.library = OpenLibrary(con, settings["lookup"])
         self.stopping = threading.Event()
 
@@ -180,15 +139,21 @@ class Pipeline:
             raise Stopping
 
     def unread(self, photo_id: int) -> list[int]:
-        return [r["id"] for r in self.con.execute(
-            "SELECT id FROM sighting s WHERE photo_id = ? AND NOT EXISTS (SELECT 1 FROM model_run r WHERE "
-            "r.sighting_id = s.id AND stage = 'read' AND error IS NULL) AND NOT EXISTS (SELECT 1 FROM belief b WHERE "
-            "b.subject_type = 'sighting' AND b.subject_id = s.id) ORDER BY id", (photo_id,))]
+        """Books never read, or whose outline has changed since."""
+        return [s for s in sightings_of(self.con, photo_id) if self._older(
+            "SELECT MAX(created_at) FROM model_run WHERE sighting_id = ? AND stage = 'read' AND error IS NULL",
+            "SELECT created_at FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND type = 'outline' "
+            "ORDER BY model_run_id IS NULL DESC, id DESC LIMIT 1", s)]
 
     def unidentified(self, photo_id: int) -> list[int]:
-        return [r["id"] for r in self.con.execute(
-            "SELECT id FROM sighting s WHERE photo_id = ? AND NOT EXISTS (SELECT 1 FROM belief b WHERE "
-            "b.subject_type = 'sighting' AND b.subject_id = s.id) ORDER BY id", (photo_id,))]
+        """Books with no belief, or read since the last one."""
+        return [s for s in sightings_of(self.con, photo_id) if self._older(
+            "SELECT MAX(created_at) FROM belief WHERE subject_type = 'sighting' AND subject_id = ?",
+            "SELECT MAX(created_at) FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND type = 'text'", s)]
+
+    def _older(self, done_query: str, changed_query: str, sighting_id: int) -> bool:
+        done, changed = (self.con.execute(q, (sighting_id,)).fetchone()[0] for q in (done_query, changed_query))
+        return done is None or (changed is not None and done < changed)
 
     def remaining_stages(self, photo_id: int) -> list[str]:
         """What a first run of this photo still has to do, if the app was closed part-way."""
@@ -202,16 +167,15 @@ class Pipeline:
         row = self.con.execute("SELECT file_hash FROM photo WHERE id = ?", (photo_id,)).fetchone()
         return photos.file_path(self.originals, row["file_hash"])
 
-    def run(self, photo_id: int, model: str, stages=STAGES, sightings: list[int] | None = None, closer: bool = False,
-            resume: bool = False, progress=lambda stage, done=0, total=0: None):
+    def run(self, photo_id: int, model: str, stages=STAGES, sightings: list[int] | None = None, resume: bool = False, progress=lambda stage, done=0, total=0: None):
         """Run the chosen stages in order, for a whole photo or only some of its sightings."""
         belief.ensure_weight(self.con, f"model:{model}")
-        if "find" in stages or "read" in stages:
-            progress("load")
-            self.runner.load(model)
         if "find" in stages:
             progress("find")
-            self.find(photo_id, model, closer)
+            self.find(photo_id)
+        if "read" in stages:
+            progress("load")
+            self.runner.load(model)
         targets = sightings or (self.unread if resume else lambda p: sightings_of(self.con, p))(photo_id)
         if "read" in stages:
             progress("read", 0, len(targets))
@@ -237,58 +201,54 @@ class Pipeline:
             return self.settings["lookup"]["min_interval_s"] if stage == "identify" else None
         return row["seconds"] / parallel
 
-    def _record(self, stage: str, model: str, started: float, **fields) -> int:
+    def _record(self, stage: str, model: str, version: str, started: float, **fields) -> int:
         config = self.settings[{"find": "find", "read": "read", "identify": "lookup"}[stage]]
-        return db.insert(self.con, "model_run", stage=stage, model=model, model_version=self.runner.version(model),
+        return db.insert(self.con, "model_run", stage=stage, model=model, model_version=version,
                          settings=config, duration_s=round(time.monotonic() - started, 2), created_at=db.now(), **fields)
 
-    def find(self, photo_id: int, model: str, closer: bool = False) -> None:
-        config = self.settings["find"]
+    def find(self, photo_id: int) -> None:
         started = time.monotonic()
         image = photos.upright(self.photo_path(photo_id))
-        parts = tiles(image.width > image.height, config) if closer else [WHOLE]
-        side, limit, tokens = ((config["tile_image_long_side"], config["tile_max_books"], config["tile_max_tokens"])
-                               if closer else (config["image_long_side"], config["max_books"], config["max_tokens"]))
-
-        def look(part):
-            pixels = [round(v * size) for v, size in zip(part, image.size * 2, strict=True)]
-            return self.runner.ask(photos.jpeg(image.crop(pixels), side), FIND_PROMPT, find_schema(limit), tokens)
-
-        with ThreadPoolExecutor(self.settings["runner"]["parallel"]) as pool:
-            answers = list(pool.map(look, parts))
-        run = self._record("find", model, started, method="tiles" if closer else "whole photo", photo_id=photo_id,
-                           prompt_version=FIND_PROMPT_VERSION,
-                           raw_output=[{"part": part, "answer": a} for part, a in zip(parts, answers, strict=True)])
-        boxes = [box for part, answer in zip(parts, answers, strict=True)
-                 for book in parse_books(answer["choices"][0]["message"]["content"])
-                 if (box := usable(from_tile(book["bbox_2d"], part)))]
-        known = {s: outline_of(self.con, s) for s in sightings_of(self.con, photo_id)}
-        for box in without_cut_offs(boxes) if closer else boxes:
-            match = max(known, key=lambda s: overlap(known[s], box), default=None)
-            if match is None or overlap(known[match], box) < SAME_OUTLINE_OVERLAP:
+        books = self.outliner.outline(image)
+        scale = np.array([photos.OUTLINE_SCALE / image.width, photos.OUTLINE_SCALE / image.height])
+        found = [b | {"quad": quad} for b in books if (quad := usable((np.array(b["quad"]) * scale).tolist()))]
+        run = self._record("find", NAME, self.outliner.version(), started, method="find then trace", photo_id=photo_id,
+                           raw_output=found)
+        known = {s: outline_of(self.con, s) for s in all_sightings(self.con, photo_id)}
+        for book in found:
+            match = max(known, key=lambda s: overlap(known[s], book["quad"]), default=None)
+            if match is not None and overlap(known[match], book["quad"]) >= SAME_OUTLINE_OVERLAP:
+                del known[match]
+            else:
                 match = add_sighting(self.con, photo_id)
-                known[match] = box
-            add_evidence(self.con, match, "outline", {"box": box}, f"model:{model}", model_run_id=run)
+            add_evidence(self.con, match, "outline", {"quad": book["quad"]}, f"model:{NAME}", raw_score=book["score"],
+                         model_run_id=run)
+
+    def crop(self, image, sighting_id: int) -> bytes:
+        """The book cut out along its outline and straightened."""
+        scale = np.array([image.width, image.height]) / photos.OUTLINE_SCALE
+        cut = straighten(np.asarray(image), np.array(outline_of(self.con, sighting_id)) * scale, CROP_MARGIN)
+        return photos.jpeg(Image.fromarray(cut), self.settings["read"]["image_long_side"])
 
     def read(self, image, photo_id: int, sighting_id: int, model: str) -> None:
         self._check_running()
         config = self.settings["read"]
         started = time.monotonic()
-        crop = photos.jpeg(photos.crop(image, outline_of(self.con, sighting_id)), config["image_long_side"])
+        crop, version = self.crop(image, sighting_id), self.runner.version(model)
         fields = {"method": "crop", "photo_id": photo_id, "sighting_id": sighting_id,
                   "prompt_version": READ_PROMPT_VERSION}
         try:
             answer = self.runner.ask(crop, READ_PROMPT, READ_SCHEMA, config["max_tokens"])
         except httpx.HTTPError as error:
             self._check_running()
-            self._record("read", model, started, error=repr(error), **fields)
+            self._record("read", model, version, started, error=repr(error), **fields)
             return
         try:
             seen = json.loads(answer["choices"][0]["message"]["content"])
         except ValueError:
-            self._record("read", model, started, raw_output=answer, error="answer was cut short", **fields)
+            self._record("read", model, version, started, raw_output=answer, error="answer was cut short", **fields)
             return
-        run = self._record("read", model, started, raw_output=answer, **fields)
+        run = self._record("read", model, version, started, raw_output=answer, **fields)
         source = f"model:{model}"
         text = add_evidence(self.con, sighting_id, "text", seen, source, raw_score=seen["confidence"], model_run_id=run)
         verdict = add_evidence(self.con, sighting_id, "is_book", {"is_book": belief.YES if seen["is_book"] else belief.NO},
@@ -307,15 +267,15 @@ class Pipeline:
             return
         seen = json.loads(row["value"])
         title, author = seen["title"].strip(), seen["author"].strip()
-        started = time.monotonic()
+        started, version = time.monotonic(), self.runner.version(model)
         fields = {"method": "open library search", "photo_id": photo_id, "sighting_id": sighting_id}
         try:
             docs = self.library.search(title, author) if title else []
         except (httpx.HTTPError, RuntimeError) as error:
-            self._record("identify", model, started, error=repr(error), **fields)
+            self._record("identify", model, version, started, error=repr(error), **fields)
             belief.revise(self.con, sighting_id)
             return
-        run = self._record("identify", model, started, raw_output=docs, **fields)
+        run = self._record("identify", model, version, started, raw_output=docs, **fields)
         candidates = [({"work_id": save_work(self.con, d)}, round(d["score"], 4)) for d in docs]
         for value, score in candidates or [({belief.OTHER: True}, UNMATCHED_SCORE)]:
             evidence_id = add_evidence(self.con, sighting_id, "work", value, source, raw_score=score, model_run_id=run)

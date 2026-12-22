@@ -7,14 +7,16 @@ import time
 from pathlib import Path
 
 import httpx
+import numpy as np
 import pytest
 import zxingcpp
 from fastapi.testclient import TestClient
-from PIL import ExifTags, Image
+from PIL import ExifTags, Image, ImageDraw
 
 from bookshelf import belief, db
 from bookshelf.openlibrary import OpenLibrary, save_work, valid_isbn
-from bookshelf.pipeline import Job, from_tile, parse_books, tiles, without_cut_offs
+from bookshelf.outline import distinct, in_order, overlap, reading_order, straighten, tiles
+from bookshelf.pipeline import Job
 from bookshelf.settings import load_settings as load_any_settings
 from bookshelf.setup import fetch, setup
 from bookshelf.web import create_app
@@ -32,8 +34,21 @@ def load_settings(root):
     return load_any_settings(root, local=False)
 
 
+def box(x1, y1, x2, y2):
+    return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+
+
+class FakeOutliner:
+    quads = [box(0, 0, 100, 1000), box(100, 0, 200, 1000)]
+
+    def version(self): return "test"
+
+    def outline(self, image):
+        scale = (image.width / 1000, image.height / 1000)
+        return [{"quad": [[x * scale[0], y * scale[1]] for x, y in q], "score": 0.9, "traced": True} for q in self.quads]
+
+
 class FakeRunner:
-    boxes = [[0, 0, 100, 1000], [100, 0, 200, 1000]]
 
     def load(self, name): ...
     def stop(self): ...
@@ -41,8 +56,7 @@ class FakeRunner:
     def version(self, name): return "test"
 
     def ask(self, image, prompt, schema, max_tokens):
-        found = {"books": [{"bbox_2d": b} for b in self.boxes]}
-        return {"choices": [{"message": {"content": json.dumps(READ if "text" in schema["properties"] else found)}}]}
+        return {"choices": [{"message": {"content": json.dumps(READ)}}]}
 
 
 def fake_get(path, **params):
@@ -55,6 +69,7 @@ def fake_get(path, **params):
 def client(tmp_path):
     app = create_app(load_settings(ROOT), tmp_path)
     app.state.pipeline.runner = FakeRunner()
+    app.state.pipeline.outliner = FakeOutliner()
     app.state.pipeline.library._get = fake_get
     with TestClient(app, base_url="http://localhost", headers={"X-Bookshelf": "1"}) as c:
         c.con = app.state.pipeline.con
@@ -145,9 +160,9 @@ def test_barcode_photo_gives_edition_and_work(client, photo):
 
 
 def test_missed_book_and_redraw(client, photo):
-    added = client.post(f"/api/photos/{photo['id']}/sightings", json={"box": [500, 0, 600, 900]}).json()["id"]
-    client.post(f"/api/sightings/{added}/outline", json={"box": [510, 0, 610, 900]})
-    assert client.get(f"/api/sightings/{added}").json()["box"] == [510, 0, 610, 900]
+    added = client.post(f"/api/photos/{photo['id']}/sightings", json={"quad": box(500, 0, 600, 900)}).json()["id"]
+    client.post(f"/api/sightings/{added}/outline", json={"quad": box(510, 0, 610, 900)})
+    assert client.get(f"/api/sightings/{added}").json()["quad"] == box(510, 0, 610, 900)
 
 
 def test_records_are_append_only(client, photo):
@@ -162,10 +177,9 @@ def test_foreign_hosts_and_forged_requests_are_refused(client):
     assert client.post("/api/photos", files={"file": png("blue")}).status_code == 403
 
 
-def test_isbn_checksums_and_cut_off_answers():
+def test_isbn_checksums():
     assert valid_isbn("978-0-441-01359-3") == ISBN and valid_isbn("0-441-17271-7") == "0441172717"
     assert valid_isbn("9780441013594") is None and valid_isbn("5012345678900") is None
-    assert parse_books('{"books":[{"bbox_2d":[1,2,3,4]},{"bbox_2d":[5,') == [{"bbox_2d": [1, 2, 3, 4]}]
 
 
 def test_weight_change_applies_without_touching_evidence(client, photo):
@@ -177,22 +191,10 @@ def test_weight_change_applies_without_touching_evidence(client, photo):
 
 
 def test_many_books_read_in_parallel(client, monkeypatch):
-    monkeypatch.setattr(FakeRunner, "boxes", [[x, 0, x + 20, 1000] for x in range(0, 1000, 20)])
+    monkeypatch.setattr(FakeOutliner, "quads", [box(x, 0, x + 20, 1000) for x in range(0, 1000, 20)])
     photo = finished(client, client.post("/api/photos", files={"file": png("green")}).json()["id"])
     assert len(photo["books"]) == 50
     assert all(b["read"]["title"] == "Dune" and b["works"][0]["title"] == "Dune" for b in photo["books"])
-
-
-def test_tiles_map_back_and_drop_cut_off_outlines():
-    parts = tiles(False, load_settings(ROOT)["find"])
-    assert len(parts) == 6 and parts[0][:2] == (0, 0) and parts[-1][2:] == (1, 1)
-    assert from_tile([0, 0, 1000, 1000], (0.5, 0.5, 1, 1)) == [500, 500, 1000, 1000]
-    assert without_cut_offs([[0, 0, 50, 300], [0, 0, 50, 500], [50, 0, 100, 500]]) == [[0, 0, 50, 500], [50, 0, 100, 500]]
-
-
-def test_look_closer(client, photo):
-    client.post(f"/api/photos/{photo['id']}/run", json={"model": MODEL, "closer": True})
-    assert len(finished(client, photo["id"])["books"]) > 2
 
 
 def test_duplicate_catalogue_records_count_as_one_work(client):
@@ -204,7 +206,7 @@ def test_duplicate_catalogue_records_count_as_one_work(client):
 
 
 def test_no_belief_is_ever_certain(client, photo):
-    added = client.post(f"/api/photos/{photo['id']}/sightings", json={"box": [500, 0, 600, 900]}).json()["id"]
+    added = client.post(f"/api/photos/{photo['id']}/sightings", json={"quad": box(500, 0, 600, 900)}).json()["id"]
     nothing_known = client.get(f"/api/sightings/{added}").json()["works"]
     sure = verdict(client, photo["books"][0], title="Dune", authors="Frank Herbert")["works"]
     assert all(0 < w["p"] < 1 for w in nothing_known + sure)
@@ -265,6 +267,7 @@ def test_unfinished_photos_resume_after_restart(tmp_path):
     def open_app():
         app = create_app(load_settings(ROOT), tmp_path)
         app.state.pipeline.runner = FakeRunner()
+        app.state.pipeline.outliner = FakeOutliner()
         app.state.pipeline.library._get = fake_get
         return app, TestClient(app, base_url="http://localhost", headers={"X-Bookshelf": "1"})
 
@@ -327,3 +330,59 @@ def test_setup_checks_downloads(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         fetch("https://x/y", tmp_path / "bad.bin", "0" * 64)
     assert not list(tmp_path.glob("bad*"))
+
+
+LEANING = [[300, 100], [400, 100], [200, 900], [100, 900]]
+
+
+def test_leaning_book_is_cropped_straight():
+    page = Image.new("RGB", (1000, 1000), "white")
+    ImageDraw.Draw(page).polygon([tuple(p) for p in LEANING], fill="black")
+    cut = straighten(np.asarray(page), LEANING, 0)
+    assert cut.shape[0] > 7 * cut.shape[1] and cut.mean() < 10
+
+
+def test_corner_order_and_reading_order():
+    assert in_order([LEANING[i] for i in (2, 0, 3, 1)]) == LEANING
+    shelf = [{"quad": box(x, y, x + 40, y + 200), "score": 1} for y in (500, 0) for x in (300, 100)]
+    assert [b["quad"][0] for b in reading_order(shelf)] == [[100, 0], [300, 0], [100, 500], [300, 500]]
+
+
+def test_repeats_and_lumped_books_are_dropped():
+    single = [box(x, 0, x + 50, 300) for x in (0, 50, 100)]
+    books = [{"quad": q, "score": 0.8} for q in [*single, box(2, 0, 51, 299), box(0, 0, 150, 300)]]
+    assert sorted(b["quad"][0][0] for b in distinct(books)) == [0, 50, 100]
+    assert overlap(single[0], single[1]) == 0 and overlap(single[0], single[0]) == pytest.approx(1)
+    assert tiles(100, 50, [1.0]) == [(0, 0, 100, 50)] and max(t[2] for t in tiles(100, 50, [0.4])) == 100
+
+
+def test_new_outlines_replace_old_ones_but_keep_what_a_person_touched(client, photo, monkeypatch):
+    touched, untouched = photo["books"]
+    verdict(client, touched, title="Mine")
+    monkeypatch.setattr(FakeOutliner, "quads", [LEANING])
+    client.post(f"/api/photos/{photo['id']}/run", json={"model": MODEL})
+    books = finished(client, photo["id"])["books"]
+    assert untouched["id"] not in [b["id"] for b in books] and len(books) == 2
+    assert next(b for b in books if b["id"] == touched["id"])["works"][0]["title"] == "Mine"
+    assert client.con.execute("SELECT COUNT(*) FROM sighting").fetchone()[0] == 3
+
+
+def test_confirmed_outline_wins_and_is_read_again(client, photo):
+    book = photo["books"][0]["id"]
+    assert client.app.state.pipeline.unread(photo["id"]) == []
+    assert client.post(f"/api/sightings/{book}/outline", json={"quad": LEANING}).status_code == 200
+    assert client.app.state.pipeline.unread(photo["id"]) == [book]
+    client.post(f"/api/photos/{photo['id']}/run", json={"model": MODEL, "stages": ["read", "identify"], "sighting_id": book})
+    while client.get(f"/api/sightings/{book}").json()["job"]["active"]:
+        time.sleep(0.02)
+    assert client.app.state.pipeline.unread(photo["id"]) == []
+    assert client.get(f"/api/sightings/{book}").json()["quad"] == LEANING
+    crossed = [LEANING[i] for i in (0, 0, 0, 0)]
+    assert client.post(f"/api/sightings/{book}/outline", json={"quad": crossed}).status_code == 400
+
+
+def test_region_shows_beyond_the_photo_edge(client, photo):
+    url = f"/api/photos/{photo['id']}/region"
+    reply = client.get(url, params={"left": -100, "top": -100, "right": 300, "bottom": 300})
+    assert Image.open(io.BytesIO(reply.content)).getpixel((2, 2)) == (0, 0, 0)
+    assert client.get(url, params={"left": 5, "top": 0, "right": 5, "bottom": 9}).status_code == 400

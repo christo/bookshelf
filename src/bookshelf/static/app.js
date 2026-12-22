@@ -1,7 +1,8 @@
-const OTHER = "other", SURE = 0.8, POLL_MS = 1500, NOTICE_MS = 5000, LOCATE_MS = 10000, SCALE = 1000, MIN_DRAG = 5;
+import { outlineEditor } from "./editor.js";
+const OTHER = "other", SURE = 0.8, POLL_MS = 1500, NOTICE_MS = 5000, LOCATE_MS = 10000, SCALE = 1000;
 const view = document.getElementById("view"), notice = document.getElementById("notice");
 const pct = p => p == null ? "" : p > 0.99 ? ">99%" : p < 0.01 ? "<1%" : `${Math.round(p * 100)}%`;
-const STEPS = { find: "Find books", read: "Read them", identify: "Look them up" };
+const STEPS = { find: "Outline books", read: "Read them", identify: "Look them up" };
 let config, timer, noticeTimer, visit = 0, shown = [];
 
 function el(tag, props = {}, ...children) {
@@ -62,7 +63,7 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 function jobText(job) {
   if (job.stage === "waiting") return job.ahead ? `Waiting for ${plural(job.ahead, "photo")} ahead` : "Starting";
   if (job.stage === "load") return "Starting the model";
-  if (job.stage === "find") return "Finding books";
+  if (job.stage === "find") return "Outlining books";
   return `${job.stage === "read" ? "Reading" : "Looking up"} book ${Math.min(job.done + 1, job.total)} of ${job.total}`;
 }
 function jobBar(job) {
@@ -178,25 +179,12 @@ async function placeForm(photo) {
     await render(); }) }, name, el("datalist", { id: "places" }, places.map(p => el("option", { value: p.name }))), type, lat, lon, here, clear, el("button", {}, "Save place"));
 }
 
-function drawBox(frame, overlay, done) {
-  frame.classList.add("drawing"); overlay.classList.add("drawing");
-  say("Drag across the book on the photo");
-  const box = svg("rect", { class: "on" });
-  let from;
-  const at = e => { const r = overlay.getBoundingClientRect();
-    return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height].map(v => Math.round(Math.min(1, Math.max(0, v)) * SCALE)); };
-  const span = to => [Math.min(from[0], to[0]), Math.min(from[1], to[1]), Math.max(from[0], to[0]), Math.max(from[1], to[1])];
-  overlay.onpointerdown = e => { from = at(e); overlay.setPointerCapture(e.pointerId); overlay.append(box); };
-  overlay.onpointermove = e => { if (!from) return; const [a, b, c, d] = span(at(e));
-    for (const [k, v] of Object.entries({ x: a, y: b, width: c - a, height: d - b })) box.setAttribute(k, v); };
-  overlay.onpointerup = attempt(async e => {
-    if (!from) return;
-    const result = span(at(e)); from = null; box.remove();
-    if (result[2] - result[0] < MIN_DRAG || result[3] - result[1] < MIN_DRAG) { say("Too small, drag again"); return; }
-    overlay.onpointerdown = overlay.onpointermove = overlay.onpointerup = null;
-    await done(result);
-  });
-  frame.scrollIntoView({ behavior: "smooth", block: "nearest" });
+const middleOf = quad => [0, 1].map(i => quad.reduce((sum, p) => sum + p[i], 0) / quad.length);
+function shapeLikeNeighbour(books, x, y) {
+  const distance = b => { const [mx, my] = middleOf(b.quad); return Math.hypot(mx - x, my - y); };
+  const near = [...books].sort((a, b) => distance(a) - distance(b))[0]?.quad ?? [[0, 0], [60, 0], [60, 300], [0, 300]];
+  const [mx, my] = middleOf(near);
+  return near.map(([px, py]) => [px - mx + x, py - my + y].map(v => Math.min(SCALE, Math.max(0, v))));
 }
 
 async function photoView(id, bookId) {
@@ -204,20 +192,36 @@ async function photoView(id, bookId) {
   if (book && book.photo_id !== +id) throw new Error("That book is in another photo");
   const model = el("select", { "aria-label": "Model" }, config.models.map(m => el("option", { value: m.name, disabled: !m.available }, m.available ? m.name : `${m.name} (not installed)`)));
   model.value = config.default_model;
-  const run = (stages, sighting_id, closer = false) => attempt(async () => { await api(`photos/${id}/run`, { model: model.value, stages, sighting_id, closer }); await render(); });
+  const run = (stages, sighting_id) => attempt(async () => { await api(`photos/${id}/run`, { model: model.value, stages, sighting_id }); await render(); });
   const overlay = svg("svg", { viewBox: `0 0 ${SCALE} ${SCALE}`, preserveAspectRatio: "none", "aria-hidden": "true" });
   const drawOutlines = (books, busy) => overlay.replaceChildren(...books.map(b => {
-    const [x1, y1, x2, y2] = b.box, sure = bookName(b, busy).p >= SURE;
-    const rect = svg("rect", { x: x1, y: y1, width: x2 - x1, height: y2 - y1, class: `${sure ? "sure" : "unsure"} ${b.id === +bookId ? "on" : ""}` });
+    const sure = bookName(b, busy).p >= SURE;
+    const rect = svg("polygon", { points: b.quad.map(p => p.join(",")).join(" "), class: `${sure ? "sure" : "unsure"} ${b.id === +bookId ? "on" : ""}` });
     rect.addEventListener("click", () => { location.hash = `#/photo/${id}/${b.id}`; });
     return rect;
   }));
   const frame = el("div", { className: "photo" }, el("img", { src: `/api/images/${id}`, alt: `Photo ${id}` }), overlay);
-  const addMissed = () => drawBox(frame, overlay, async box => {
-    const added = await api(`photos/${id}/sightings`, { box });
-    if (!photo.job?.active) await api(`photos/${id}/run`, { model: model.value, stages: ["read", "identify"], sighting_id: added.id });
-    location.hash = `#/photo/${id}/${added.id}`;
-  });
+  const side = el("div");
+  const edit = (quad, save) => {
+    const others = photo.books.map(b => b.quad).filter(q => q !== quad);
+    side.replaceChildren(outlineEditor({ el, svg, photo, quad, others, oncancel: render, onconfirm: q => attempt(() => save(q))() }));
+    side.scrollIntoView({ block: "start" });
+  };
+  const readAgain = async sighting_id => { await api(`photos/${id}/run`, { model: model.value, stages: ["read", "identify"], sighting_id }); };
+  const addMissed = () => {
+    say("Tap roughly where the missing book is");
+    frame.classList.add("drawing"); frame.scrollIntoView({ block: "nearest" });
+    overlay.addEventListener("click", e => {
+      e.stopPropagation(); frame.classList.remove("drawing");
+      const r = overlay.getBoundingClientRect();
+      const at = [(e.clientX - r.left) / r.width * SCALE, (e.clientY - r.top) / r.height * SCALE];
+      edit(shapeLikeNeighbour(photo.books, ...at), async quad => {
+        const added = await api(`photos/${id}/sightings`, { quad });
+        await readAgain(added.id);
+        location.hash = `#/photo/${id}/${added.id}`;
+      });
+    }, { capture: true, once: true });
+  };
   const job = photo.job, busy = !!job?.active;
   const editor = el("details", { className: "editor" }, el("summary", { className: "button" }, "Edit time and place"),
     el("h2", {}, "Time taken"), timeForm(photo), el("h2", {}, "Place"), await placeForm(photo),
@@ -244,18 +248,29 @@ async function photoView(id, bookId) {
       el("dt", {}, "Place"), el("dd", {}, photo.location.place_name || (photo.location.latitude == null ? "Unknown" : "Not named yet"),
         photo.location.latitude == null ? null : el("div", { className: "soft" }, `${nearText(photo.location)} (${sourceText(photo.location)})`))),
     editor,
-    job?.error ? el("p", { className: "warn" }, `Processing stopped: ${job.error}. Press “Run model” to try again.`) : null, status,
+    job?.error ? el("p", { className: "warn" }, `Processing stopped: ${job.error}. Press “Outline and read again” to retry.`) : null, status,
     el("div", { className: "split" },
       el("div", { className: "stick" }, frame,
         el("div", { className: "row" }, el("button", { onclick: addMissed }, "Add a missed book"), model,
-          el("button", { disabled: busy, onclick: run(["find", "read", "identify"]) }, "Run model"),
-          el("button", { disabled: busy, onclick: run(["find", "read", "identify"], undefined, true), title: "Slower. For crowded photos where books were missed." }, "Look closer"))),
-      el("div", {}, book ? bookPanel(book, { run, busy, redraw: () => drawBox(frame, overlay, async box => {
-        await api(`sightings/${book.id}/outline`, { box });
-        if (!busy) await api(`photos/${id}/run`, { model: model.value, stages: ["read", "identify"], sighting_id: book.id });
-        await render(); }) }) : null,
-        count, list)));
+          el("button", { disabled: busy, onclick: run(["find", "read", "identify"]), title: "Outlines and reads every book again. Your corrections are kept." }, "Outline and read again"))),
+      el("div", {}, side, count, list)));
+  if (book) {
+    const at = photo.books.findIndex(b => b.id === book.id), go = step => { const next = photo.books[at + step]; return el("button", { disabled: !next, onclick: () => { location.hash = `#/photo/${id}/${next.id}`; } }, step < 0 ? "Previous book" : "Next book"); };
+    const adjust = () => edit(photo.books[at]?.quad ?? book.quad, async quad => {
+      await api(`sightings/${book.id}/outline`, { quad });
+      await readAgain(book.id); await render(); say("Outline confirmed. Reading it again.");
+    });
+    side.replaceChildren(el("div", { className: "row" }, go(-1), go(1)), bookPanel(book, { busy: busy || book.job?.active, adjust, again: attempt(async () => { await readAgain(book.id); await render(); }) }));
+  }
   showBooks(photo.books, busy);
+  if (!busy && book?.job?.active) {
+    const followBook = async () => {
+      const latest = await api(`sightings/${book.id}`);
+      if (!side.isConnected) return;
+      if (latest.job?.active || isEditing()) poll(followBook); else { await render(); if (latest.job?.error) say(`Reading stopped: ${latest.job.error}`); }
+    };
+    poll(followBook);
+  }
   if (busy) { status.replaceChildren(jobPanel(job)); poll(follow); }
 }
 
@@ -269,7 +284,7 @@ function trailItem(e) {
     e.duration_s != null && `${e.duration_s}s`, e.crop_hash && `crop ${e.crop_hash.slice(0, 8)}`, localTime(e.created_at)];
   return el("li", {}, `${person ? "You" : e.model ?? e.source} ${what}`, el("div", { className: "soft" }, facts.filter(Boolean).join(" · ")));
 }
-function bookPanel(book, { run, busy, redraw }) {
+function bookPanel(book, { busy, adjust, again }) {
   const vote = body => attempt(async () => { await api(`sightings/${book.id}/verdict`, { suggestion_visible: book.works.length > 1, ...body }); await render(); });
   const results = el("div");
   const title = el("input", { placeholder: "Title", "aria-label": "Title", required: true, value: book.read?.title ?? "" });
@@ -286,8 +301,9 @@ function bookPanel(book, { run, busy, redraw }) {
   });
   const isbn = el("input", { placeholder: "ISBN", "aria-label": "ISBN", inputMode: "numeric", required: true });
   const scanned = async result => { await render(); say(result.message); };
-  return el("section", {}, el("h1", {}, bookName(book).title), el("img", { className: "crop", src: `/api/sightings/${book.id}/crop?box=${book.box}`, alt: "Crop of this book" }),
+  return el("section", {}, el("h1", {}, bookName(book).title), el("img", { className: "crop", src: `/api/sightings/${book.id}/crop?${book.quad.flat()}`, alt: "Crop of this book" }),
     book.read ? el("p", { className: "soft" }, `Reads: ${book.read.text || "nothing legible"}`) : null,
+    book.job?.active ? el("div", { className: "row" }, el("span", { className: "spinner", "aria-hidden": "true" }), jobText(book.job)) : null,
     book.errors.length ? el("p", { className: "warn" }, `Last problem: ${book.errors.at(-1).error}`) : null,
     book.works.map(c => el("div", { className: "candidate" }, el("div", { className: "row" },
       el("span", {}, c.candidate === OTHER ? "None of these" : c.title, el("div", { className: "soft" }, c.detail ?? "")),
@@ -299,7 +315,7 @@ function bookPanel(book, { run, busy, redraw }) {
     book.editions.filter(e => e.candidate !== OTHER).map(e => el("p", {}, `Edition: ${e.title}, ${e.detail} (${pct(e.p)})`)),
     el("div", { className: "row" }, el("button", { onclick: vote({ kind: "work", cannot_tell: true }) }, "Can’t tell"),
       el("button", { onclick: vote({ kind: "is_book", is_book: book.is_book < 0.5 ? "yes" : "no" }) }, book.is_book < 0.5 ? "It is a book" : "Not a book"),
-      el("button", { onclick: redraw }, "Redraw outline"), el("button", { disabled: busy, onclick: run(["read", "identify"], book.id) }, "Read again")),
+      el("button", { onclick: adjust }, "Adjust outline"), el("button", { disabled: busy, onclick: again }, "Read again")),
     el("details", {}, el("summary", {}, "It’s something else"), el("form", { className: "row", onsubmit: search }, title, author, el("button", {}, "Search")), results),
     el("details", {}, el("summary", {}, "Add ISBN or barcode"),
       el("form", { className: "row", onsubmit: attempt(async () => scanned(await api(`sightings/${book.id}/isbn`, { isbn: isbn.value }))) }, isbn, el("button", {}, "Save ISBN")),
@@ -309,7 +325,7 @@ function bookPanel(book, { run, busy, redraw }) {
         el("li", {}, h.candidates.map(c => `${c.candidate === OTHER ? "None of these" : c.title} ${pct(c.p)}`).join(", "))))));
 }
 
-const isEditing = () => !!(document.activeElement?.matches("input, select") || document.querySelector(".drawing, details[open]"));
+const isEditing = () => !!(document.activeElement?.matches("input, select") || document.querySelector(".drawing, .zoom, details[open]"));
 function poll(update) {
   clearTimeout(timer);
   const mine = visit;
