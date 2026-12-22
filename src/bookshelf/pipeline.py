@@ -19,7 +19,14 @@ from PIL import Image
 
 from . import belief, db, overlaps, photos
 from .llama import Runner
-from .openlibrary import GOOD_MATCH, OpenLibrary, save_as_read, save_work, searchable, title_beside_author
+from .openlibrary import (
+    GOOD_MATCH,
+    OpenLibrary,
+    save_as_read,
+    save_work,
+    searchable,
+    title_beside_author,
+)
 from .outline import NAME, Outliner, area, blurs, in_order, overlap, straighten
 
 STAGES = ("find", "match", "read", "identify")
@@ -40,6 +47,7 @@ MIN_OUTLINE_AREA = 20
 MAX_TEXT = 200
 
 READ_PROMPT_VERSION = "read-1"
+MATCHING = "+match-2"  # change when better matching is worth looking up unsure books again
 READ_PROMPT = (
     "This crop shows one book spine or cover, possibly with slivers of its neighbours. Transcribe only the main book. "
     "Copy text exactly as printed, in its original language. Use an empty string for anything you cannot read: never "
@@ -252,14 +260,34 @@ class Pipeline:
         return [s for s in sightings_of(self.con, photo_id) if changed(s)]
 
     def unidentified(self, photo_id: int) -> list[int]:
-        """Books with no belief, or read since the last one."""
+        """Books with no belief, read since the last one, or left unsure by an older way of matching."""
         def waiting(sighting_id):
             known, read = self.con.execute(
                 "SELECT (SELECT MAX(created_at) FROM belief WHERE subject_type = 'sighting' AND subject_id = :s), (SELECT "
                 "MAX(created_at) FROM evidence WHERE subject_type = 'sighting' AND subject_id = :s AND type = 'text')",
                 {"s": sighting_id}).fetchone()
-            return known is None or (read is not None and known < read)
+            if known is None or (read is not None and known < read):
+                return True
+            last = self.con.execute("SELECT model_version FROM model_run WHERE sighting_id = ? AND stage = 'identify' "
+                                    "ORDER BY id DESC LIMIT 1", (sighting_id,)).fetchone()
+            return bool(last and not last["model_version"].endswith(MATCHING) and self.unsure(sighting_id))
         return [s for s in sightings_of(self.con, photo_id) if waiting(s)]
+
+    def unsure(self, sighting_id: int) -> bool:
+        """Neither the models nor a person have said what this is."""
+        best = next(iter(belief.current(self.con, sighting_id, "work")), None)
+        found = best and best["candidate"] != belief.OTHER and best["p"] >= belief.SURE
+        not_a_book = any(c["candidate"] == belief.NO and c["p"] > 0.5 for c in belief.current(self.con, sighting_id, "is_book"))
+        return not found and not not_a_book and belief.answer(self.con, sighting_id) is None
+
+    def worth_a_second_look(self, photo_id: int) -> list[int]:
+        """Unsure books the second model has not tried yet, if there is one."""
+        model = self.settings["second_model"]
+        if not model or model == self.settings["default_model"] or not self.runner.available(model):
+            return []
+        tried = {r["sighting_id"] for r in self.con.execute(
+            "SELECT DISTINCT sighting_id FROM model_run WHERE photo_id = ? AND stage = 'identify' AND model = ?", (photo_id, model))}
+        return [s for s in sightings_of(self.con, photo_id) if s not in tried and self.unsure(s)]
 
     def remaining_stages(self, photo_id: int) -> list[str]:
         """What this photo still needs: work the app was closed during, or outlines from an older outliner."""
@@ -423,7 +451,7 @@ class Pipeline:
         text_id, seen = read
         author = seen["author"].strip()
         title = title_beside_author(seen["title"].strip(), author, seen["text"])
-        started, version = time.monotonic(), self.runner.version(model)
+        started, version = time.monotonic(), self.runner.version(model) + MATCHING
         fields = {"method": "catalogue search", "photo_id": photo_id, "sighting_id": sighting_id}
         try:
             docs = self.library.search(title, author, seen["text"]) if title else []

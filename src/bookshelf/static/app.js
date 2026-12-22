@@ -112,7 +112,8 @@ async function watchQueue() {
       el("progress", { max: uploading.total, value: uploading.done, "aria-label": "Upload progress" }), el("div", { className: "soft" }, "Keep this page open until it finishes."))));
   if (queue.active) parts.push(el("div", { className: "lanes" }, queue.lanes.filter(l => l.total || l.uncounted).map(lane)),
     el("div", { className: "row" }, queue.photos.slice(0, QUEUE_SHOWN).map(queueItem),
-      queue.photos.length > QUEUE_SHOWN ? el("span", { className: "soft" }, `+${queue.photos.length - QUEUE_SHOWN} waiting`) : null, queue.seconds_left ? el("span", { className: "soft" }, minutes(queue.seconds_left)) : null));
+      queue.photos.length > QUEUE_SHOWN ? el("span", { className: "soft" }, `+${queue.photos.length - QUEUE_SHOWN} waiting`) : null, queue.seconds_left ? el("span", { className: "soft" }, minutes(queue.seconds_left)) : null),
+    queue.second_looks ? el("p", { className: "soft" }, `A slower, better reader is checking unsure books in ${plural(queue.second_looks, "photo")}. New photos go first.`) : null);
   queueStrip.replaceChildren(...parts);
   if (queue.active || uploading) queueTimer = setTimeout(watchQueue, POLL_MS);
 }

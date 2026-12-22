@@ -115,6 +115,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     worker = Worker()
     jobs: dict[int, Job] = {}
     book_jobs: dict[int, Job] = {}
+    second_looks: dict[int, Job] = {}
     numbers = itertools.count()
     batch_start = 0  # the queue shown covers work added since it was last empty
     copies = Copies(con, pipeline.photo_path)
@@ -126,6 +127,8 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         for photo in con.execute("SELECT id FROM photo ORDER BY id DESC").fetchall():
             if stages := pipeline.remaining_stages(photo["id"]):
                 start(photo["id"], RunRequest(model=settings["default_model"], stages=stages), resume=True)
+            else:
+                look_again(photo["id"])
         yield
         worker.stop()
         pipeline.stop()
@@ -163,10 +166,20 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     def start(photo_id: int, request: RunRequest, resume: bool = False) -> None:
         if request.model not in settings["models"]:
             raise HTTPException(httpx.codes.BAD_REQUEST, "Unknown model")
-        nonlocal batch_start
         queue, key = (book_jobs, request.sighting_id) if request.sighting_id else (jobs, photo_id)
         if key in queue and queue[key].active:
             raise HTTPException(httpx.codes.CONFLICT, "Already being processed")
+        enqueue(queue, key, photo_id, request, [request.sighting_id] if request.sighting_id else None, resume)
+
+    def look_again(photo_id: int) -> None:
+        """In the background, let the second model read what the first left unsure."""
+        books = pipeline.worth_a_second_look(photo_id)
+        if books and not (photo_id in second_looks and second_looks[photo_id].active):
+            enqueue(second_looks, photo_id, photo_id,
+                    RunRequest(model=settings["second_model"], stages=["read", "identify"]), books, resume=True)
+
+    def enqueue(queue: dict[int, Job], key: int, photo_id: int, request: RunRequest, books: list[int] | None, resume: bool) -> None:
+        nonlocal batch_start
         number = next(numbers)
         if not any(j.active for j in all_jobs()):
             batch_start = number
@@ -183,23 +196,28 @@ def create_app(settings: dict, root: Path) -> FastAPI:
                     last = left == 0
                 if last:
                     failed = next((e for f in lookups if (e := None if f.cancelled() else f.exception())), None)
-                    job.finish(failed and (str(failed) or repr(failed)))
+                    done(failed and (str(failed) or repr(failed)))
             for lookup in lookups:
                 lookup.add_done_callback(finished)
             if not lookups:
-                job.finish()
+                done()
+
+        def done(error=None):
+            if queue is jobs and not error and not worker.stopped:
+                look_again(photo_id)
+            job.finish(error)
 
         def work():
             try:
                 finish_after(pipeline.run(photo_id, request.model, request.stages,
-                                          [request.sighting_id] if request.sighting_id else None, resume, job.update,
+                                          books, resume, job.update,
                                           worker.let_urgent_in if resume else lambda: None))
             except Exception as error:  # shown in the app: one bad run must not stop the queue
                 job.finish(str(error) or repr(error))
         worker.submit(work, number, job.priority)
 
     def all_jobs() -> list[Job]:
-        return [*jobs.values(), *book_jobs.values()]
+        return [*jobs.values(), *book_jobs.values(), *second_looks.values()]
 
     def describe_job(queue: dict[int, Job], key: int) -> dict | None:
         job = queue.get(key)
@@ -299,6 +317,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         left = [j.seconds_left(pipeline.pace) for j in active]
         return {"active": len(active), "lanes": [lane(s) for s in ("find", "read", "identify")],
                 "photos": [{"id": p} | describe_job(jobs, p) for p, j in jobs.items() if j.active],
+                "second_looks": sum(j.active for j in second_looks.values()),
                 "seconds_left": None if None in left else sum(left)}
 
     @app.get("/api/books")

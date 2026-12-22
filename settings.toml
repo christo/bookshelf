@@ -2,6 +2,8 @@
 operator = "Operator"
 data_dir = "data"
 default_model = "qwen3.5-4b"
+# A better but slower model, which reads again what the default one left unsure. Used if installed; "" turns it off.
+second_model = "qwen3.5-9b"
 
 [server]
 # "127.0.0.1" limits the app to this computer. "0.0.0.0" lets anyone on the same network open it, with no login.

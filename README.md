@@ -10,7 +10,7 @@ Built and used on an Apple Silicon Mac. Linux should work but is untested.
 1. Install [uv](https://docs.astral.sh/uv/) and [llama.cpp](https://github.com/ggml-org/llama.cpp): `brew install uv llama.cpp`
 2. `git clone` this repository and `cd` into it
 3. `uv sync` installs Python and the libraries
-4. `uv run bookshelf setup` downloads the models (about 3.8 GB)
+4. `uv run bookshelf setup` downloads the models (about 3.8 GB). `uv run bookshelf setup qwen3.5-9b` adds a slower, better one that rereads unsure books
 5. `uv run bookshelf`, then open http://127.0.0.1:8765
 
 | What | Where it comes from | In git? |

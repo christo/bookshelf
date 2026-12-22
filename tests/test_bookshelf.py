@@ -452,6 +452,7 @@ def test_formats_and_records_without_an_author_join_the_same_work():
 
 
 def test_unmatched_book_is_shown_as_read_and_can_be_confirmed(client, monkeypatch):
+    monkeypatch.setitem(client.app.state.pipeline.settings, "second_model", "")
     monkeypatch.setattr(client.app.state.pipeline.library, "_get", lambda *a, **k: {"docs": []})
     photo = finished(client, client.post("/api/photos", files={"file": png("orange")}).json()["id"])
     best = photo["books"][0]["works"][0]
@@ -569,7 +570,7 @@ def test_queue_summary_counts_each_stage_and_empties(client):
     release.set()
     finished(client, first)
     finished(client, second)
-    assert client.get("/api/queue").json() == {"active": 0, "photos": [], "seconds_left": 0, "lanes": [
+    assert client.get("/api/queue").json() == {"active": 0, "photos": [], "second_looks": 0, "seconds_left": 0, "lanes": [
         {"stage": s, "done": 0, "total": 0, "uncounted": 0} for s in ("find", "read", "identify")]}
 
 
@@ -726,3 +727,31 @@ def test_editions_confirm_a_work_filed_under_a_short_title(client):
 def test_an_author_alone_is_not_the_title():
     assert title_beside_author("ACKER", "Kathy Acker", "Kathy / ACKER / in memoriam to identity") == "in memoriam to identity"
     assert title_beside_author("Emma", "Jane Austen", "Emma / Jane Austen") == "Emma"
+
+
+def test_unsure_books_get_a_second_look_from_the_better_model(client, monkeypatch):
+    runner, asked = client.app.state.pipeline.runner, []
+    unreadable = READ | {"title": "Dvne Mxssxah Qzz", "author": "", "text": "Dvne"}
+    monkeypatch.setattr(FakeRunner, "load", lambda self, name: setattr(self, "model", name))
+    def ask(image, prompt, schema, max_tokens):
+        asked.append(runner.model)
+        return {"choices": [{"message": {"content": json.dumps(READ if runner.model == SECOND else unreadable)}}]}
+    monkeypatch.setattr(runner, "ask", ask, raising=False)
+    photo_id = client.post("/api/photos", files={"file": png("olive")}).json()["id"]
+    for _ in range(200):
+        if client.get("/api/queue").json()["active"] == 0:
+            break
+        time.sleep(0.02)
+    assert asked == [MODEL] * 2 + [SECOND] * 2
+    books = client.get(f"/api/photos/{photo_id}").json()["books"]
+    assert all(b["works"][0]["title"] == "Dune" and b["works"][0]["p"] >= belief.SURE for b in books)
+    assert client.app.state.pipeline.worth_a_second_look(photo_id) == []
+
+
+def test_unsure_books_are_looked_up_again_when_matching_improves(client, photo, monkeypatch):
+    pipeline = client.app.state.pipeline
+    assert pipeline.remaining_stages(photo["id"]) == []
+    monkeypatch.setattr("bookshelf.pipeline.MATCHING", "+newer")
+    assert pipeline.remaining_stages(photo["id"]) == []  # already sure
+    monkeypatch.setattr(pipeline, "unsure", lambda sighting_id: True)
+    assert pipeline.remaining_stages(photo["id"]) == ["identify"]
