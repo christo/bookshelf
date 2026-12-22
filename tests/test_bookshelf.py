@@ -386,3 +386,8 @@ def test_region_shows_beyond_the_photo_edge(client, photo):
     reply = client.get(url, params={"left": -100, "top": -100, "right": 300, "bottom": 300})
     assert Image.open(io.BytesIO(reply.content)).getpixel((2, 2)) == (0, 0, 0)
     assert client.get(url, params={"left": 5, "top": 0, "right": 5, "bottom": 9}).status_code == 400
+
+
+def test_every_reply_names_the_code_version(client):
+    versions = {client.get(path).headers["X-Bookshelf-Version"] for path in ("/", "/api/config", "/api/photos")}
+    assert len(versions) == 1 and versions.pop()

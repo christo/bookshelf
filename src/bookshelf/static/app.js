@@ -3,7 +3,7 @@ const OTHER = "other", SURE = 0.8, POLL_MS = 1500, NOTICE_MS = 5000, LOCATE_MS =
 const view = document.getElementById("view"), notice = document.getElementById("notice");
 const pct = p => p == null ? "" : p > 0.99 ? ">99%" : p < 0.01 ? "<1%" : `${Math.round(p * 100)}%`;
 const STEPS = { find: "Outline books", read: "Read them", identify: "Look them up" };
-let config, timer, noticeTimer, visit = 0, shown = [];
+let config, timer, noticeTimer, visit = 0, shown = [], version, outdated = false;
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -32,6 +32,9 @@ async function api(path, body) {
   const response = await fetch(`/api/${path}`, body === undefined ? {} : {
     method: "POST", body: form ? body : JSON.stringify(body),
     headers: { "X-Bookshelf": "1", ...(form ? {} : { "Content-Type": "application/json" }) } });
+  const current = response.headers.get("X-Bookshelf-Version");
+  version ??= current;
+  if (current && current !== version) outdated = true;
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : `Request failed (${response.status})`);
   return data;
@@ -100,7 +103,7 @@ async function photosView() {
     const failed = [];
     let last;
     for (const [i, file] of files.entries()) {
-      status.replaceChildren(el("section", { className: "working" },
+      status.replaceChildren(el("section", { className: "working uploading" },
         el("div", { className: "row" }, el("span", { className: "spinner", "aria-hidden": "true" }), el("strong", {}, `Uploading photo ${i + 1} of ${files.length}…`)),
         el("progress", { max: files.length, value: i, "aria-label": "Upload progress" }), el("p", {}, "Keep this page open until the upload finishes.")));
       try { last = await api("photos", upload(file)); if (last.needs_location) await assumeHere(last.id); if (last.duplicate) say(`${file.name} is already here`); }
@@ -325,13 +328,16 @@ function bookPanel(book, { busy, adjust, again }) {
         el("li", {}, h.candidates.map(c => `${c.candidate === OTHER ? "None of these" : c.title} ${pct(c.p)}`).join(", "))))));
 }
 
-const isEditing = () => !!(document.activeElement?.matches("input, select") || document.querySelector(".drawing, .zoom, details[open]"));
+const isEditing = () => !!(document.activeElement?.matches("input, select") || document.querySelector(".uploading, .drawing, .zoom, details[open]"));
 function poll(update) {
   clearTimeout(timer);
   const mine = visit;
   timer = setTimeout(async () => {
     if (mine !== visit) return;
-    try { await update(); }
+    try {
+      await update();
+      if (outdated && mine === visit && !isEditing()) location.reload();
+    }
     catch { if (mine === visit) { say("Can’t reach the laptop. Trying again…"); poll(update); } }
   }, POLL_MS);
 }
@@ -347,7 +353,11 @@ async function render() {
     shown = [page, id, bookId];
     window.scrollTo(0, samePage ? scroll : 0);
     if (newBook) document.querySelector("section")?.scrollIntoView({ block: "nearest" });
-  } catch (error) { fill(view, el("p", { className: "warn" }, error.message), el("button", { onclick: render }, "Try again")); }
+    if (outdated && mine === visit) location.reload();
+  } catch (error) {
+    // The app was updated while this page was open: load the new page instead of showing an error.
+    if (outdated) { location.reload(); return; }
+    fill(view, el("p", { className: "warn" }, error.message), el("button", { onclick: render }, "Try again")); }
 }
 window.addEventListener("hashchange", render);
 render();

@@ -1,3 +1,4 @@
+import hashlib
 import io
 import itertools
 import json
@@ -41,6 +42,7 @@ REGION_LIMIT = 3000  # editing near an edge shows a little beyond the photo
 MAX_UPLOAD_BYTES = 60 * 1024 * 1024
 # Browsers cannot send this header across sites without permission, which blocks forged requests.
 APP_HEADER = "x-bookshelf"
+VERSION_HEADER = "X-Bookshelf-Version"
 BARCODE_SCORE = 0.97
 TIME_PATTERNS = {
     "exact": r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?(\.\d+)?([+-]\d\d:\d\d|Z)?",
@@ -87,6 +89,13 @@ class Isbn(BaseModel):
     isbn: str
 
 
+def code_version() -> str:
+    """Changes whenever the app's code does, so pages left open know to reload."""
+    source = Path(str(files("bookshelf")))
+    code = sorted(p for p in source.rglob("*") if p.suffix in (".py", ".js", ".css", ".html"))
+    return hashlib.sha256(b"".join(p.read_bytes() for p in code)).hexdigest()[:12]
+
+
 def create_app(settings: dict, root: Path) -> FastAPI:
     con = db.Database(root / settings["data_dir"] / DATABASE)
     db.initialise(con, settings["operator"])
@@ -97,6 +106,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     book_jobs: dict[int, Job] = {}
     numbers = itertools.count()
     write_lock = threading.Lock()
+    version = code_version()
 
     @asynccontextmanager
     async def lifespan(_):
@@ -117,6 +127,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'"
         response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers[VERSION_HEADER] = version
         if not request.url.path.startswith("/api/images/"):
             response.headers["Cache-Control"] = "no-cache"
         return response
