@@ -17,11 +17,14 @@ from PIL import ExifTags, Image, ImageDraw
 
 from bookshelf import belief, db
 from bookshelf.openlibrary import (
+    GOOD_MATCH,
     GoogleBooks,
     OpenLibrary,
     merged,
     save_work,
     similarity,
+    support,
+    title_beside_author,
     valid_isbn,
 )
 from bookshelf.outline import (
@@ -695,3 +698,31 @@ def test_an_answer_is_one_choice_that_can_be_changed_or_cleared(client, photo):
     kept = client.con.execute("SELECT COUNT(*) FROM evidence WHERE subject_id = ? AND subject_type = 'sighting' AND "
                               "model_run_id IS NULL", (book["id"],)).fetchone()[0]
     assert kept == 6  # nothing said is lost
+
+
+@pytest.mark.parametrize("title, author, text, record, writer, fits", [
+    ("Icon of Liberation", "Sarah Irving", "Leila Khaled / Icon of Liberation / Sarah Irving", ("Leila Khaled", "Icon of Liberation"), "Sarah Irving", True),
+    ("jojo moyes Night Music", "", "jojo moyes Night Music", ("Night Music", ""), "Jojo Moyes", True),
+    ("Dune Messiah", "Frank Herbert", "Dune Messiah Frank Herbert", ("Dune", ""), "Frank Herbert", False),
+    ("Dune", "Herbert", "Dune Herbert", ("Dune Messiah", ""), "Frank Herbert", False),
+    ("Nietzsche", "Christophe Fiat", "Christophe Fiat Nietzsche", ("Nietzsche", ""), "Friedrich Nietzsche", False),
+    ("James Joyce", "Random House", "James Joyce Random House", ("James Joyce", ""), "Pendragon House", False),
+    ("Science", "Lawrence Krauss", "The War on Science Lawrence Krauss", ("Science of Science", ""), "Alexander Krauss", False),
+    ("Windows 8", "Smith", "Windows 8 Smith", ("Windows 7", ""), "John Smith", False)])
+def test_a_record_must_explain_the_cover(title, author, text, record, writer, fits):
+    doc = {"title": record[0], "subtitle": record[1], "author_name": [writer]}
+    assert (support(title, author, text, doc) >= GOOD_MATCH) == fits
+
+
+def test_editions_confirm_a_work_filed_under_a_short_title(client):
+    library = client.app.state.pipeline.library
+    library._get = lambda path, **params: (
+        {"entries": [{"title": "Hamas", "subtitle": "a beginner's guide"}]} if path.endswith("/editions.json")
+        else {"docs": [{"key": "/works/OL9W", "title": "Hamas", "author_name": ["Khaled Hroub"]}]})
+    best, = library.search("Hamas a beginner's guide", "Khaled Hroub", "HAMAS / A BEGINNER'S GUIDE / KHALED HROUB")
+    assert best["score"] >= GOOD_MATCH
+
+
+def test_an_author_alone_is_not_the_title():
+    assert title_beside_author("ACKER", "Kathy Acker", "Kathy / ACKER / in memoriam to identity") == "in memoriam to identity"
+    assert title_beside_author("Emma", "Jane Austen", "Emma / Jane Austen") == "Emma"

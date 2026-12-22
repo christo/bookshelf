@@ -32,8 +32,10 @@ FORMAT_WORDS = re.compile(
 GOOGLE_PAUSE_S = 3600
 TIMEOUT_S = 25
 MIN_NAME_LENGTH = 2
+PUBLISHER_WORDS = {"house", "press", "books"}  # not taken as an author's surname
 NOT_FOUND = "null"
 GOOD_MATCH = 0.8
+MAX_WORKS_CHECKED, MAX_EDITIONS = 2, 50
 AS_READ = "read:"  # marks works that no catalogue has confirmed
 
 
@@ -106,6 +108,49 @@ def similarity(title: str, author: str, doc: dict) -> float:
     author_part = author_score(author, names)
     score = min(TITLE_SHARE * title_score + (1 - TITLE_SHARE) * author_part, title_score + MAX_AUTHOR_LIFT)
     return score if author_part >= SAME_NAME else score * OTHER_AUTHOR_FACTOR
+
+
+def share_found(words: list[str], among: list[str]) -> float:
+    """How much of some words appears, roughly, among others, using each once.
+    Long words count for more, so "the" and "of" do not decide."""
+    left, found = list(among), 0
+    for word in words:
+        match = max(left, key=lambda a: fuzz.ratio(word, a), default="")
+        if fuzz.ratio(word, match) / 100 >= SAME_WORD:
+            left.remove(match)
+            found += len(word)
+    return found / max(sum(map(len, words)), 1)
+
+
+def support(title: str, author: str, text: str, doc: dict) -> float:
+    """How well a record fits everything printed on a book, whichever part of it was taken for the title.
+
+    The author must be on the book, the record's title and subtitle must be printed on it, and the title that was read
+    must be covered by the record: "Dune" does not explain "Dune Messiah".
+    """
+    read = utils.default_process(title).split()
+    printed = utils.default_process(text).split()
+    printed += [w for w in read + words_of(author) if w not in printed]
+    record = utils.default_process(f"{doc['title']} {doc.get('subtitle') or ''}").split()
+    names = [n for name in doc.get("author_name", []) if (n := words_of(name))]
+    writers = [w for n in names for w in n]
+    signed = any(len(n[-1]) >= MIN_FUZZY_LENGTH and n[-1] not in PUBLISHER_WORDS and share_found(n[-1:], printed) for n in names)
+    # A record named only after its author, such as "Nietzsche" by Nietzsche, matches any book about them.
+    if not signed or not share_found(read, record) or share_found(record, writers) == 1:
+        return 0.0
+    if not {w for w in record if w.isdigit()} <= set(printed):
+        return 0.0
+    return min(share_found(record, printed), share_found(read, record + writers))
+
+
+def title_beside_author(title: str, author: str, text: str) -> str:
+    """The title, or the rest of the text if what was read as the title is only the author's name."""
+    lines = [line.strip() for line in re.split(r"[\n/]", text)]
+    names = words_of(author)
+    if not names or share_found(utils.default_process(title).split(), names) < 1:
+        return title
+    rest = [line for line in lines if searchable(line) and share_found(utils.default_process(line).split(), names) < SAME_NAME]
+    return rest[0] if rest else title
 
 
 def plain_title(title: str) -> str:
@@ -238,22 +283,38 @@ class OpenLibrary(Catalogue):
             tries.append({"q": f"title:({fuzzy})" + (f" author:({surname}~)" if len(surname) >= MIN_FUZZY_LENGTH else "")})
         return tries
 
-    def search(self, title: str, author: str = "") -> list[dict]:
-        """Best matches first, each with a 'score' from 0 to 1."""
+    def editions(self, work_key: str) -> list[dict]:
+        return (self._get(f"{work_key}/editions.json", limit=MAX_EDITIONS) or {}).get("entries", [])
+
+    def check_editions(self, docs: list[dict], title: str, author: str, text: str) -> None:
+        """A work is often filed under a short title, while its editions carry the subtitle printed on the cover."""
+        def promise(doc):
+            return max(support(title, author, text, doc), author_score(author or title, doc.get("author_name") or [""]))
+        likely = [d for d in sorted(docs, key=promise, reverse=True) if d["key"].startswith("/works/") and promise(d) >= SAME_WORD]
+        for doc in likely[:MAX_WORKS_CHECKED]:
+            for edition in self.editions(doc["key"]):
+                if edition.get("title"):
+                    named = {"title": edition["title"], "subtitle": edition.get("subtitle")}
+                    doc["score"] = max(doc["score"], support(title, author, text, doc | named))
+
+    def search(self, title: str, author: str = "", text: str = "") -> list[dict]:
+        """Best matches first, each with a 'score' from 0 to 1. The text is everything read on the book."""
         if not searchable(title):
             return []
         found: dict[str, dict] = {}
 
         def add(docs):
             for doc in docs:
-                found.setdefault(doc["key"], doc | {"score": similarity(title, author, doc)})
+                found.setdefault(doc["key"], doc | {"score": max(similarity(title, author, doc), support(title, author, text, doc))})
             return any(d["score"] > GOOD_MATCH for d in found.values())
         for params in self.attempts(title, author):
             body = self._get("/search.json", **params, fields=SEARCH_FIELDS, limit=self.config["max_candidates"] * 2)
             if add((body or {}).get("docs", [])):
                 break
         else:
-            add(self.google.search(title, author))
+            self.check_editions(list(found.values()), title, author, text)
+            if not add([]):
+                add(self.google.search(title, author))
         return merged(list(found.values()))[: self.config["max_candidates"]]
 
     def by_isbn(self, isbn: str) -> tuple[dict, dict] | None:

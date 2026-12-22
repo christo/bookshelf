@@ -19,7 +19,7 @@ from PIL import Image
 
 from . import belief, db, overlaps, photos
 from .llama import Runner
-from .openlibrary import GOOD_MATCH, OpenLibrary, save_as_read, save_work, searchable
+from .openlibrary import GOOD_MATCH, OpenLibrary, save_as_read, save_work, searchable, title_beside_author
 from .outline import NAME, Outliner, area, blurs, in_order, overlap, straighten
 
 STAGES = ("find", "match", "read", "identify")
@@ -421,11 +421,12 @@ class Pipeline:
             belief.revise(self.con, sighting_id)
             return
         text_id, seen = read
-        title, author = seen["title"].strip(), seen["author"].strip()
+        author = seen["author"].strip()
+        title = title_beside_author(seen["title"].strip(), author, seen["text"])
         started, version = time.monotonic(), self.runner.version(model)
         fields = {"method": "catalogue search", "photo_id": photo_id, "sighting_id": sighting_id}
         try:
-            docs = self.library.search(title, author) if title else []
+            docs = self.library.search(title, author, seen["text"]) if title else []
         except (httpx.HTTPError, RuntimeError) as error:
             self._record("identify", model, version, started, error=repr(error), **fields)
             belief.revise(self.con, sighting_id)
