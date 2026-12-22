@@ -166,6 +166,16 @@ def test_a_title_is_doubted_if_another_model_could_read_none(client, monkeypatch
     assert best["title"] == "Dune" and best["p"] < belief.SURE
 
 
+def test_what_a_model_made_of_two_books_does_not_count_once_they_are_split(client, photo):
+    book = photo["books"][0]["id"]
+    run = client.con.execute("SELECT MAX(id) FROM model_run WHERE stage = 'find'").fetchone()[0]
+    for right, title in ((99, "Dune"), (50, None)):  # barely moved, then halved
+        add_evidence(client.con, book, "outline", {"quad": box(0, 0, right, 1000)}, "model:test", model_run_id=run)
+        belief.revise(client.con, book)
+        best = belief.current(client.con, book, "work")[0]
+        assert (best["candidate"] != belief.OTHER) == bool(title)
+
+
 def test_user_outweighs_model_and_can_change_their_mind(client, photo):
     book = photo["books"][0]
     dune, messiah = int(book["works"][0]["candidate"]), save_work(client.con, MESSIAH)

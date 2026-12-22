@@ -28,7 +28,7 @@ from .openlibrary import (
     searchable,
     title_beside_author,
 )
-from .outline import NAME, Outliner, area, blurs, in_order, overlap, straighten
+from .outline import NAME, Outliner, area, blurs, corners_of, in_order, moved, overlap, straighten
 
 STAGES = ("find", "match", "read", "identify")
 SAME_SHELF = "same_shelf"
@@ -36,7 +36,6 @@ HIDDEN_COLOUR = (128, 128, 128)
 MAX_COMPARED = 200  # photos to compare a new one with, latest first
 SAME_OUTLINE_OVERLAP = 0.35
 BOOKS_BETWEEN_PAUSES = 8
-BARELY_MOVED = 0.85  # an outline this close to the one last read needs no new reading
 CROP_MARGIN = 0.02
 UNMATCHED_SCORE = 0.6
 NO_TITLE_SCORE = 0.85  # enough to doubt another model, which may have made up a famous title for a book nobody can read
@@ -91,11 +90,7 @@ def outline_of(con: db.Database, sighting_id: int, before: str = "9999") -> list
     row = con.execute("SELECT value FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND "
                       "type = 'outline' ORDER BY created_at <= ? DESC, model_run_id IS NULL DESC, id DESC LIMIT 1",
                       (sighting_id, before)).fetchone()
-    value = json.loads(row["value"])
-    if "quad" in value:
-        return value["quad"]
-    x1, y1, x2, y2 = value["box"]  # how outlines were stored before they could lean
-    return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+    return corners_of(json.loads(row["value"]))
 
 
 def covers_of(con: db.Database, sighting_id: int) -> list[int]:
@@ -282,7 +277,7 @@ class Pipeline:
                                 "NULL AND model = COALESCE(?, model)", (sighting_id, model)).fetchone()[0]
 
     def _moved(self, sighting_id: int, since: str) -> bool:
-        return overlap(outline_of(self.con, sighting_id, since), outline_of(self.con, sighting_id)) < BARELY_MOVED
+        return moved(outline_of(self.con, sighting_id, since), outline_of(self.con, sighting_id))
 
     def unidentified(self, photo_id: int) -> list[int]:
         """Books with no belief, read since the last one, or left unsure by an older way of matching or a failed lookup."""

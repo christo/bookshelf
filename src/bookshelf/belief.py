@@ -18,6 +18,7 @@ import math
 import sqlite3
 
 from . import db
+from .outline import corners_of, moved
 
 STRENGTH = 6.0
 SHARPNESS = 3
@@ -104,6 +105,18 @@ def _rows(con, sighting_id: int, evidence_type: str) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+def _still_seen(con: db.Database, sighting_id: int, rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
+    """Leaves out what models made of a clearly different outline, such as of two books since split."""
+    outlines = [(r["id"], corners_of(json.loads(r["value"]))) for r in con.execute(
+        "SELECT id, value FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND type = 'outline' AND "
+        "model_run_id IS NOT NULL ORDER BY id", (sighting_id,))]
+
+    def seen(row):
+        before = [quad for number, quad in outlines if number < row["id"]]
+        return row["model_run_id"] is None or not before or not moved(before[-1], outlines[-1][1])
+    return [r for r in rows if seen(r)]
+
+
 def answer(con: db.Database, sighting_id: int) -> str | None:
     """What a person last said this is: a work's id, OTHER, NOT_A_BOOK, or None if they have not said."""
     said = [r for kind in ("work", "is_book") for r in _rows(con, sighting_id, kind) if r["model_run_id"] is None]
@@ -128,7 +141,7 @@ def revise(con: db.Database, sighting_id: int) -> None:
     """Recalculate every question about a sighting and keep the result as a new belief."""
     bases = {"work": {OTHER: OTHER_SCORE}, "edition": {OTHER: OTHER_SCORE}, "is_book": {YES: BOOK_PRIOR_SCORE, NO: 0.0}}
     for question, base in bases.items():
-        rows = _rows(con, sighting_id, question)
+        rows = _still_seen(con, sighting_id, _rows(con, sighting_id, question))
         weights = {s: weight(con, s, question) for s in {r["source"] for r in rows}}
         result = _combine(rows, weights, base)
         ranked = [{"candidate": c, "p": round(p, 4)} for c, p in sorted(result.items(), key=lambda kv: -kv[1])]

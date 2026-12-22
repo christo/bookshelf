@@ -38,6 +38,7 @@ ROOM = 0.06  # clear space to leave around a book when tracing it, as a share of
 SIMILAR_LENGTH, SIMILAR_LEAN = 0.6, 0.98
 MIN_REACH, MIN_LUMP_FILL, SAME_WIDTH, MIN_PART_SCORE = 0.7, 0.5, 0.6, 0.4
 PROMPT_POINTS = (0.2, 0.5, 0.8)
+BARELY_MOVED = 0.85  # an outline this close to an earlier one shows the same thing
 MIN_STRIP = 0.25  # as a share of the width of the outline it is left over from
 
 
@@ -53,6 +54,18 @@ def overlap(a, b) -> float:
     """Shared area as a fraction of the combined area."""
     shared = shared_area(a, b)
     return shared / max(area(a) + area(b) - shared, 1e-9)
+
+
+def corners_of(value: dict) -> list[list[float]]:
+    """The corners in a stored outline."""
+    if "quad" in value:
+        return value["quad"]
+    x1, y1, x2, y2 = value["box"]  # how outlines were stored before they could lean
+    return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+
+
+def moved(before, after) -> bool:
+    return overlap(before, after) < BARELY_MOVED
 
 
 def visible(quad, covers: list) -> list[list[list[int]]]:
