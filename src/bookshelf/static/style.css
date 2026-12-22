@@ -40,3 +40,12 @@ details { margin: .8rem 0; } summary { cursor: pointer; min-height: 2rem; }
 .trail { padding-left: 1.1rem; } .trail li { margin-bottom: .5rem; overflow-wrap: anywhere; }
 #notice { position: fixed; bottom: 1rem; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg);
   padding: .6rem 1rem; border-radius: 6px; max-width: 90vw; } #notice:empty { display: none; }
+.working { background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 6px; padding: .6rem 1rem; margin: .8rem 0; }
+.working p { margin: .4rem 0; } progress { width: 100%; accent-color: var(--accent); }
+.spinner { width: 1.2rem; height: 1.2rem; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 6s; } }
+.steps { display: flex; flex-wrap: wrap; gap: .3rem 1.2rem; list-style: none; padding: 0; margin: .4rem 0; color: var(--soft); }
+.steps .now { color: var(--text); font-weight: 600; } .steps .done { color: var(--accent); }
+.facts { display: grid; grid-template-columns: auto 1fr; gap: .3rem 1rem; margin: .5rem 0; } .facts dt { color: var(--soft); } .facts dd { margin: 0; }
+.editor summary { width: fit-content; } .editor[open] { border-bottom: 1px solid var(--line); padding-bottom: .5rem; }

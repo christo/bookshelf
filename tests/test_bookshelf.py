@@ -1,18 +1,20 @@
 import io
 import json
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 import zxingcpp
 from fastapi.testclient import TestClient
-from PIL import Image
+from PIL import ExifTags, Image
 
 from bookshelf import belief, db
 from bookshelf.__main__ import load_settings
-from bookshelf.openlibrary import save_work, valid_isbn
-from bookshelf.pipeline import from_tile, parse_books, tiles, without_cut_offs
+from bookshelf.openlibrary import OpenLibrary, save_work, valid_isbn
+from bookshelf.pipeline import Job, from_tile, parse_books, tiles, without_cut_offs
 from bookshelf.web import create_app
 
 ROOT = Path(__file__).parents[1]
@@ -63,7 +65,7 @@ def finished(client, photo_id) -> dict:
     for _ in range(200):
         photo = client.get(f"/api/photos/{photo_id}").json()
         if not photo["job"]["active"]:
-            assert "error" not in photo["job"], photo["job"]
+            assert not photo["job"]["error"], photo["job"]
             return photo
         time.sleep(0.02)
     raise AssertionError("job did not finish")
@@ -81,7 +83,7 @@ def verdict(client, book, **body):
 
 
 def test_photo_becomes_books_with_traceable_evidence(client, photo):
-    assert photo["time"]["precision"] == "unknown" and photo["location"]["latitude"] is None
+    assert photo["time"]["source"] == "upload" and photo["location"]["latitude"] is None
     assert len(photo["books"]) == 2
     best = photo["books"][0]["works"][0]
     assert best["title"] == "Dune" and 0.5 < best["p"] < 1
@@ -200,3 +202,103 @@ def test_no_belief_is_ever_certain(client, photo):
     nothing_known = client.get(f"/api/sightings/{added}").json()["works"]
     sure = verdict(client, photo["books"][0], title="Dune", authors="Frank Herbert")["works"]
     assert all(0 < w["p"] < 1 for w in nothing_known + sure)
+
+
+def test_lookups_are_kept_and_reused(tmp_path):
+    calls = []
+
+    def reply(request):
+        calls.append(request.url.path)
+        return httpx.Response(404) if "isbn" in request.url.path else httpx.Response(200, json={"docs": [DUNE]})
+
+    con = db.Database(tmp_path / "test.sqlite")
+    db.initialise(con, "Tester")
+    config = load_settings(ROOT)["lookup"] | {"min_interval_s": 0}
+    for _ in range(2):  # the second round stands for a restart
+        library = OpenLibrary(con, config)
+        library.client = httpx.Client(base_url=config["url"], transport=httpx.MockTransport(reply))
+        assert library.search("Dune", "Frank Herbert")[0]["key"] == DUNE["key"]
+        assert library.by_isbn(ISBN) is None
+    assert calls.count("/search.json") == 1 and calls.count(f"/isbn/{ISBN}.json") == 2
+    saved = [json.loads(r["response"]) for r in con.execute("SELECT response FROM lookup_cache ORDER BY query")]
+    assert None in saved and {"docs": [DUNE]} in saved
+
+
+def test_job_estimates_time_left():
+    job, pace = Job(["find", "read", "identify"], 0), {"read": 3.0, "identify": 1.0}.get
+    assert job.seconds_left(pace) is None
+    job.update("read", 0, 10)
+    assert job.seconds_left(pace) == 40 and job.seconds_left(lambda _: None) is None
+    job.stage_started -= 10
+    job.update("read", 5, 10)
+    assert job.seconds_left(pace) == 20
+    job.update("identify", 0, 10)
+    assert job.seconds_left(pace) == 10
+
+
+def test_queue_position_and_failed_jobs(client):
+    release = threading.Event()
+    client.app.state.pipeline.runner.load = lambda name: release.wait(5)
+    first, second = (client.post("/api/photos", files={"file": png(c)}).json()["id"] for c in ("blue", "black"))
+    waiting = client.get(f"/api/photos/{second}").json()["job"]
+    assert waiting["stage"] == "waiting" and waiting["ahead"] == 1
+    release.set()
+    finished(client, first)
+    assert finished(client, second)["job"]["ahead"] == 0
+
+    def broken(name):
+        raise RuntimeError("no model")
+    client.app.state.pipeline.runner.load = broken
+    client.post(f"/api/photos/{first}/run", json={"model": MODEL})
+    while (job := client.get(f"/api/photos/{first}").json()["job"])["active"]:
+        time.sleep(0.02)
+    assert job["error"] == "no model"
+
+
+def test_unfinished_photos_resume_after_restart(tmp_path):
+    def open_app():
+        app = create_app(load_settings(ROOT), tmp_path)
+        app.state.pipeline.runner = FakeRunner()
+        app.state.pipeline.library._get = fake_get
+        return app, TestClient(app, base_url="http://localhost", headers={"X-Bookshelf": "1"})
+
+    app, client = open_app()
+    reading, original = threading.Event(), app.state.pipeline.read
+    lock, reads = threading.Lock(), []
+
+    def stop_after_one(*args):
+        with lock:
+            if reads:
+                reading.set()
+                app.state.pipeline.stopping.wait(5)
+            else:
+                reads.append(1)
+        original(*args)
+    app.state.pipeline.read = stop_after_one
+    with client:
+        first, second = (client.post("/api/photos", files={"file": png(c)}).json()["id"] for c in ("blue", "black"))
+        assert reading.wait(5)
+    app, client = open_app()
+    with client:
+        for photo_id in (first, second):
+            photo = finished(client, photo_id)
+            assert [b["works"][0]["title"] for b in photo["books"]] == ["Dune", "Dune"]
+        runs = app.state.pipeline.con.execute("SELECT stage, COUNT(*) AS n FROM model_run GROUP BY stage").fetchall()
+        assert {r["stage"]: r["n"] for r in runs} == {"find": 2, "read": 4, "identify": 4}
+    app, client = open_app()
+    with client:
+        assert client.get(f"/api/photos/{first}").json()["job"] is None
+
+
+def test_time_and_place_in_the_file_beat_the_current_ones(client):
+    exif = Image.Exif()
+    exif.get_ifd(ExifTags.IFD.GPSInfo).update({1: "S", 2: (33.0, 30.0, 0.0), 3: "E", 4: (151.0, 0.0, 0.0)})
+    exif.get_ifd(ExifTags.IFD.Exif)[ExifTags.Base.DateTimeOriginal] = "2020:01:02 03:04:05"
+    buffer = io.BytesIO()
+    Image.new("RGB", (200, 100)).save(buffer, "JPEG", exif=exif)
+    added = client.post("/api/photos", files={"file": buffer.getvalue()}).json()
+    assert added["needs_location"] is False
+    photo = finished(client, added["id"])
+    assert (photo["time"]["taken_at"], photo["time"]["source"]) == ("2020-01-02T03:04:05", "file")
+    assert (photo["location"]["latitude"], photo["location"]["longitude"]) == (-33.5, 151)
+    assert client.post("/api/photos", files={"file": png("white")}).json()["needs_location"] is True

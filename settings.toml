@@ -3,10 +3,11 @@ data_dir = "data"
 default_model = "qwen3.5-4b"
 
 [server]
-host = "127.0.0.1"
+# "0.0.0.0" lets anyone on the same network open the app, with no login. "127.0.0.1" limits it to this laptop.
+host = "0.0.0.0"
 port = 8765
 # Names this app answers to. ".ts.net" covers private access through `tailscale serve`.
-allowed_hosts = ["127.0.0.1", "localhost", "*.ts.net"]
+allowed_hosts = ["127.0.0.1", "localhost", "fog.local", "*.ts.net"]
 
 [runner]
 command = "llama-server"

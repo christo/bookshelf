@@ -1,9 +1,11 @@
 import io
+import itertools
 import json
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import datetime
 from importlib.resources import files
 from pathlib import Path
 from typing import Literal
@@ -19,7 +21,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import belief, db, photos
 from .openlibrary import save_edition, save_work, valid_isbn
-from .pipeline import STAGES, Pipeline, add_evidence, add_sighting, outline_of, sightings_of, usable
+from .pipeline import STAGES, Job, Pipeline, add_evidence, add_sighting, outline_of, sightings_of, usable
 
 DATABASE = "bookshelf.sqlite"
 VIEW_LONG_SIDE = 2000
@@ -80,14 +82,18 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     belief.ensure_weight(con, db.OPERATOR, belief.OPERATOR_WEIGHT)
     pipeline = Pipeline(con, settings, root)
     worker = ThreadPoolExecutor(1)
-    jobs: dict[int, dict] = {}
+    jobs: dict[int, Job] = {}
+    numbers = itertools.count()
     write_lock = threading.Lock()
 
     @asynccontextmanager
     async def lifespan(_):
+        for photo in con.execute("SELECT id FROM photo ORDER BY id").fetchall():
+            if stages := pipeline.remaining_stages(photo["id"]):
+                start(photo["id"], RunRequest(model=settings["default_model"], stages=stages), resume=True)
         yield
         worker.shutdown(wait=False, cancel_futures=True)
-        pipeline.runner.stop()
+        pipeline.stop()
 
     app = FastAPI(title="Bookshelf", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.pipeline = pipeline
@@ -114,22 +120,28 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     def rows(sql: str, *args) -> list[dict]:
         return [dict(r) for r in con.execute(sql, args)]
 
-    def start(photo_id: int, request: RunRequest) -> None:
+    def start(photo_id: int, request: RunRequest, resume: bool = False) -> None:
         if request.model not in settings["models"]:
             raise HTTPException(httpx.codes.BAD_REQUEST, "Unknown model")
-        if jobs.get(photo_id, {}).get("active"):
+        if photo_id in jobs and jobs[photo_id].active:
             raise HTTPException(httpx.codes.CONFLICT, "This photo is already being processed")
-        jobs[photo_id] = {"active": True, "message": "Waiting"}
+        job = jobs[photo_id] = Job(request.stages, next(numbers))
 
         def work():
             try:
                 pipeline.run(photo_id, request.model, request.stages,
-                             [request.sighting_id] if request.sighting_id else None, request.closer,
-                             lambda text: jobs[photo_id].update(message=text))
-                jobs[photo_id] = {"active": False, "message": "Done"}
+                             [request.sighting_id] if request.sighting_id else None, request.closer, resume, job.update)
+                job.finish()
             except Exception as error:  # shown in the app: one bad run must not stop the queue
-                jobs[photo_id] = {"active": False, "message": "", "error": str(error) or repr(error)}
+                job.finish(str(error) or repr(error))
         worker.submit(work)
+
+    def describe_job(photo_id: int) -> dict | None:
+        job = jobs.get(photo_id)
+        return job and {
+            "active": job.active, "stage": job.stage, "stages": job.stages, "done": job.done, "total": job.total,
+            "error": job.error, "seconds_left": job.seconds_left(pipeline.pace) if job.active else None,
+            "ahead": sum(j.active and j.number < job.number for j in list(jobs.values()))}
 
     def describe_photo(photo) -> dict:
         taken, where = db.latest(con, "photo_time", photo["id"]), db.latest(con, "photo_location", photo["id"])
@@ -137,7 +149,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         return dict(photo) | {
             "time": dict(taken), "location": dict(where) | {
                 "place_name": place["name"] if place else "", "place_type": place["type"] if place else "unknown"},
-            "book_count": len(sightings_of(con, photo["id"])), "job": jobs.get(photo["id"])}
+            "book_count": len(sightings_of(con, photo["id"])), "job": describe_job(photo["id"])}
 
     def named(candidates: list[dict], table: str) -> list[dict]:
         for c in candidates:
@@ -182,15 +194,15 @@ def create_app(settings: dict, root: Path) -> FastAPI:
             digest = photos.store(pipeline.originals, data)
             existing = con.execute("SELECT id FROM photo WHERE file_hash = ?", (digest,)).fetchone()
             if existing:
-                return {"id": existing["id"], "duplicate": True}
+                return {"id": existing["id"], "duplicate": True, "needs_location": False}
             photo_id = db.insert(con, "photo", file_hash=digest, file_name=file.filename, width=width, height=height,
                                  uploaded_by=db.OPERATOR_ID, uploaded_at=db.now())
             taken, where = found["taken_at"], found["location"]
-            db.insert(con, "photo_time", photo_id=photo_id, taken_at=taken, precision="exact" if taken else "unknown",
-                      source="file", created_at=db.now())
+            db.insert(con, "photo_time", photo_id=photo_id, precision="exact", source="file" if taken else "upload",
+                      taken_at=taken or datetime.now().astimezone().isoformat(timespec="seconds"), created_at=db.now())
             db.insert(con, "photo_location", photo_id=photo_id, source="file", created_at=db.now(), **(where or {}))
         start(photo_id, RunRequest(model=model or settings["default_model"]))
-        return {"id": photo_id, "duplicate": False}
+        return {"id": photo_id, "duplicate": False, "needs_location": where is None}
 
     @app.get("/api/photos/{photo_id}")
     def get_photo(photo_id: int):

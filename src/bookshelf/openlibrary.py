@@ -10,11 +10,12 @@ from rapidfuzz import fuzz, utils
 
 from . import db
 
-SEARCH_FIELDS = "key,title,subtitle,author_name,first_publish_year,edition_count"
+SEARCH_FIELDS = "key,title,subtitle,author_key,author_name,first_publish_year,edition_count"
 TITLE_SHARE = 0.7
 NO_AUTHOR_FACTOR = 0.85
 TIMEOUT_S = 25
 MIN_NAME_LENGTH = 2
+NOT_FOUND = "null"
 GOOD_MATCH = 0.8
 
 
@@ -66,17 +67,22 @@ class OpenLibrary:
             raise RuntimeError("Lookup is switched off in settings.toml")
         query = str(httpx.URL(path, params=params))
         cached = self.con.execute("SELECT response FROM lookup_cache WHERE query = ?", (query,)).fetchone()
-        if cached:
+        if cached and cached["response"] != NOT_FOUND:
             return json.loads(cached["response"])
         self._wait_turn()
         response = self.client.get(path, params=params)
         if response.status_code == httpx.codes.NOT_FOUND:
+            self._remember(query, NOT_FOUND)
             return None
         response.raise_for_status()
         body = response.json()
-        self.con.execute("INSERT OR REPLACE INTO lookup_cache VALUES (?, ?, ?)",
-                         (query, json.dumps(body, ensure_ascii=False), db.now()))
+        self._remember(query, json.dumps(body, ensure_ascii=False))
         return body
+
+    def _remember(self, query: str, response: str) -> None:
+        """Keep whole replies: their Open Library keys match the full catalogue files, for a later import.
+        Misses are kept as a record but asked again, since the book may have been added since."""
+        self.con.execute("INSERT OR REPLACE INTO lookup_cache VALUES (?, ?, ?)", (query, response, db.now()))
 
     def _wait_turn(self) -> None:
         """Space out when requests start; slow replies may overlap."""

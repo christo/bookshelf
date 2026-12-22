@@ -14,11 +14,13 @@ Tests: `uv run pytest`
 
 ## Use from a phone
 
-The app only listens on this laptop. To reach it privately from your own devices, sign in to Tailscale on both, then:
+On the same Wi-Fi, open http://fog.local:8765. There is no login, so anyone on that network can see and edit
+everything. On networks you do not trust, set `host = "127.0.0.1"` in `settings.toml` and restart.
+
+Away from home, or to let the browser share your location (it needs https), sign in to Tailscale on both devices, then:
 
     tailscale serve --bg 8765
 
-This gives an https address, which the browser needs before it will share your location.
 Do not use `tailscale funnel`: that is public, and the app has no login.
 Undo with `tailscale serve reset`.
 

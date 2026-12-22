@@ -1,6 +1,7 @@
 """Find books in a photo, read each one, then identify it. Each stage can be rerun alone."""
 
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -122,6 +123,44 @@ def add_evidence(con, sighting_id: int, kind: str, value: dict, source: str, *, 
                      polarity=polarity, source=source, created_at=db.now(), **extra)
 
 
+class Stopping(Exception):
+    """The app is closing; unfinished work resumes at the next start."""
+
+
+class Job:
+    """Progress of one queued run, and how long the rest should take."""
+
+    MIN_DONE_FOR_RATE = 3
+    RECENT_RUNS = 100
+
+    def __init__(self, stages: list[str], number: int):
+        self.stages = stages
+        self.number = number
+        self.active = True
+        self.error = None
+        self.update("waiting")
+
+    def update(self, stage: str, done: int = 0, total: int = 0) -> None:
+        if done == 0:
+            self.stage_started = time.monotonic()
+        self.stage, self.done, self.total = stage, done, total
+
+    def finish(self, error: str | None = None) -> None:
+        self.active, self.error = False, error
+
+    def seconds_left(self, pace) -> int | None:
+        """pace(stage) gives past seconds per book. None until the number of books is known."""
+        if self.stage not in ("read", "identify"):
+            return None
+        rate = pace(self.stage)
+        if self.done >= self.MIN_DONE_FOR_RATE:
+            rate = (time.monotonic() - self.stage_started) / self.done
+        rates = [(rate, self.total - self.done)]
+        if self.stage == "read" and "identify" in self.stages:
+            rates.append((pace("identify"), self.total))
+        return None if any(r is None for r, _ in rates) else round(sum(r * n for r, n in rates))
+
+
 class Pipeline:
     def __init__(self, con: db.Database, settings: dict, root: Path):
         self.con = con
@@ -130,31 +169,73 @@ class Pipeline:
         self.crops = root / settings["data_dir"] / "crops"
         self.runner = Runner(settings, root)
         self.library = OpenLibrary(con, settings["lookup"])
+        self.stopping = threading.Event()
+
+    def stop(self) -> None:
+        self.stopping.set()
+        self.runner.stop()
+
+    def _check_running(self) -> None:
+        if self.stopping.is_set():
+            raise Stopping
+
+    def unread(self, photo_id: int) -> list[int]:
+        return [r["id"] for r in self.con.execute(
+            "SELECT id FROM sighting s WHERE photo_id = ? AND NOT EXISTS (SELECT 1 FROM model_run r WHERE "
+            "r.sighting_id = s.id AND stage = 'read' AND error IS NULL) AND NOT EXISTS (SELECT 1 FROM belief b WHERE "
+            "b.subject_type = 'sighting' AND b.subject_id = s.id) ORDER BY id", (photo_id,))]
+
+    def unidentified(self, photo_id: int) -> list[int]:
+        return [r["id"] for r in self.con.execute(
+            "SELECT id FROM sighting s WHERE photo_id = ? AND NOT EXISTS (SELECT 1 FROM belief b WHERE "
+            "b.subject_type = 'sighting' AND b.subject_id = s.id) ORDER BY id", (photo_id,))]
+
+    def remaining_stages(self, photo_id: int) -> list[str]:
+        """What a first run of this photo still has to do, if the app was closed part-way."""
+        if not self.con.execute("SELECT 1 FROM model_run WHERE photo_id = ? AND stage = 'find'", (photo_id,)).fetchone():
+            return list(STAGES)
+        if self.unread(photo_id):
+            return ["read", "identify"]
+        return ["identify"] if self.unidentified(photo_id) else []
 
     def photo_path(self, photo_id: int) -> Path:
         row = self.con.execute("SELECT file_hash FROM photo WHERE id = ?", (photo_id,)).fetchone()
         return photos.file_path(self.originals, row["file_hash"])
 
     def run(self, photo_id: int, model: str, stages=STAGES, sightings: list[int] | None = None, closer: bool = False,
-            progress=lambda _: None):
+            resume: bool = False, progress=lambda stage, done=0, total=0: None):
         """Run the chosen stages in order, for a whole photo or only some of its sightings."""
         belief.ensure_weight(self.con, f"model:{model}")
         if "find" in stages or "read" in stages:
-            progress(f"Loading {model}")
+            progress("load")
             self.runner.load(model)
         if "find" in stages:
-            progress("Finding books")
+            progress("find")
             self.find(photo_id, model, closer)
-        targets = sightings or sightings_of(self.con, photo_id)
+        targets = sightings or (self.unread if resume else lambda p: sightings_of(self.con, p))(photo_id)
         if "read" in stages:
+            progress("read", 0, len(targets))
             image = photos.upright(self.photo_path(photo_id))
             with ThreadPoolExecutor(self.settings["runner"]["parallel"]) as pool:
                 for done, _ in enumerate(pool.map(lambda s: self.read(image, photo_id, s, model), targets), 1):
-                    progress(f"Read {done} of {len(targets)}")
+                    progress("read", done, len(targets))
         if "identify" in stages:
+            if resume:
+                targets = self.unidentified(photo_id)
+            progress("identify", 0, len(targets))
             with ThreadPoolExecutor(self.settings["lookup"]["parallel"]) as pool:
                 for done, _ in enumerate(pool.map(lambda s: self.identify(photo_id, s, model), targets), 1):
-                    progress(f"Looked up {done} of {len(targets)}")
+                    progress("identify", done, len(targets))
+
+    def pace(self, stage: str) -> float | None:
+        """Recent seconds per book, allowing for several being handled at once."""
+        row = self.con.execute(
+            "SELECT AVG(duration_s) AS seconds FROM (SELECT duration_s FROM model_run WHERE stage = ? AND error IS NULL "
+            "ORDER BY id DESC LIMIT ?)", (stage, Job.RECENT_RUNS)).fetchone()
+        parallel = self.settings["runner" if stage == "read" else "lookup"]["parallel"]
+        if row["seconds"] is None:
+            return self.settings["lookup"]["min_interval_s"] if stage == "identify" else None
+        return row["seconds"] / parallel
 
     def _record(self, stage: str, model: str, started: float, **fields) -> int:
         config = self.settings[{"find": "find", "read": "read", "identify": "lookup"}[stage]]
@@ -190,6 +271,7 @@ class Pipeline:
             add_evidence(self.con, match, "outline", {"box": box}, f"model:{model}", model_run_id=run)
 
     def read(self, image, photo_id: int, sighting_id: int, model: str) -> None:
+        self._check_running()
         config = self.settings["read"]
         started = time.monotonic()
         crop = photos.jpeg(photos.crop(image, outline_of(self.con, sighting_id)), config["image_long_side"])
@@ -198,6 +280,7 @@ class Pipeline:
         try:
             answer = self.runner.ask(crop, READ_PROMPT, READ_SCHEMA, config["max_tokens"])
         except httpx.HTTPError as error:
+            self._check_running()
             self._record("read", model, started, error=repr(error), **fields)
             return
         try:
@@ -215,6 +298,7 @@ class Pipeline:
             db.insert(self.con, "evidence_link", evidence_id=evidence_id, crop_hash=crop_hash)
 
     def identify(self, photo_id: int, sighting_id: int, model: str) -> None:
+        self._check_running()
         source = f"model:{model}"
         row = self.con.execute("SELECT id, value FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND "
                                "type = 'text' AND source = ? ORDER BY id DESC LIMIT 1", (sighting_id, source)).fetchone()
