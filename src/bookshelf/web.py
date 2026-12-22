@@ -14,7 +14,7 @@ from typing import Literal
 import httpx
 import zxingcpp
 from fastapi import FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field
@@ -43,6 +43,7 @@ MAX_UPLOAD_BYTES = 60 * 1024 * 1024
 # Browsers cannot send this header across sites without permission, which blocks forged requests.
 APP_HEADER = "x-bookshelf"
 VERSION_HEADER = "X-Bookshelf-Version"
+OUTDATED_PAGE = "Bookshelf has been updated. Please reload this page in your browser."
 BARCODE_SCORE = 0.97
 TIME_PATTERNS = {
     "exact": r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?(\.\d+)?([+-]\d\d:\d\d|Z)?",
@@ -125,6 +126,10 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         if request.method not in ("GET", "HEAD") and APP_HEADER not in request.headers:
             return JSONResponse({"detail": f"Missing {APP_HEADER} header"}, httpx.codes.FORBIDDEN)
         response = await call_next(request)
+        # Pages too old to send their version cannot update themselves, so say what to do.
+        if (request.url.path.startswith("/api/") and VERSION_HEADER not in request.headers
+                and request.method == "GET" and response.headers.get("content-type") == "application/json"):
+            response = JSONResponse({"detail": OUTDATED_PAGE}, httpx.codes.CONFLICT)
         response.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers[VERSION_HEADER] = version
@@ -407,5 +412,15 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         except (httpx.HTTPError, RuntimeError) as error:
             raise HTTPException(httpx.codes.BAD_GATEWAY, f"Lookup failed: {error}") from None
 
-    app.mount("/", StaticFiles(directory=str(files("bookshelf").joinpath("static")), html=True))
+    static = files("bookshelf").joinpath("static")
+
+    @app.get("/")
+    def index():
+        """Give changed code a new address, so no browser can reuse an old copy."""
+        page = static.joinpath("index.html").read_text()
+        for asset in ("app.js", "style.css"):
+            page = page.replace(f'"{asset}"', f'"{asset}?v={version}"')
+        return HTMLResponse(page)
+
+    app.mount("/", StaticFiles(directory=str(static)))
     return app

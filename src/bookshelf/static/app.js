@@ -3,7 +3,8 @@ const OTHER = "other", SURE = 0.8, POLL_MS = 1500, NOTICE_MS = 5000, LOCATE_MS =
 const view = document.getElementById("view"), notice = document.getElementById("notice");
 const pct = p => p == null ? "" : p > 0.99 ? ">99%" : p < 0.01 ? "<1%" : `${Math.round(p * 100)}%`;
 const STEPS = { find: "Outline books", read: "Read them", identify: "Look them up" };
-let config, timer, noticeTimer, visit = 0, shown = [], version, outdated = false;
+let config, timer, noticeTimer, visit = 0, shown = [], outdated = false;
+let version = new URL(import.meta.url).searchParams.get("v");
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -29,15 +30,19 @@ function say(text) {
 }
 async function api(path, body) {
   const form = body instanceof FormData;
-  const response = await fetch(`/api/${path}`, body === undefined ? {} : {
+  const response = await fetch(`/api/${path}`, body === undefined ? { headers: { "X-Bookshelf-Version": version ?? "" } } : {
     method: "POST", body: form ? body : JSON.stringify(body),
     headers: { "X-Bookshelf": "1", ...(form ? {} : { "Content-Type": "application/json" }) } });
   const current = response.headers.get("X-Bookshelf-Version");
   version ??= current;
-  if (current && current !== version) outdated = true;
+  if (current && current !== version) outdated = sessionStorage.getItem("reloadedFor") !== current && current;
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : `Request failed (${response.status})`);
   return data;
+}
+function reload() {
+  sessionStorage.setItem("reloadedFor", outdated); // once per version, so a mismatch cannot loop
+  location.reload();
 }
 const attempt = action => async event => {
   event?.preventDefault?.();
@@ -336,7 +341,7 @@ function poll(update) {
     if (mine !== visit) return;
     try {
       await update();
-      if (outdated && mine === visit && !isEditing()) location.reload();
+      if (outdated && mine === visit && !isEditing()) reload();
     }
     catch { if (mine === visit) { say("Can’t reach the laptop. Trying again…"); poll(update); } }
   }, POLL_MS);
@@ -353,10 +358,10 @@ async function render() {
     shown = [page, id, bookId];
     window.scrollTo(0, samePage ? scroll : 0);
     if (newBook) document.querySelector("section")?.scrollIntoView({ block: "nearest" });
-    if (outdated && mine === visit) location.reload();
+    if (outdated && mine === visit) reload();
   } catch (error) {
     // The app was updated while this page was open: load the new page instead of showing an error.
-    if (outdated) { location.reload(); return; }
+    if (outdated) { reload(); return; }
     fill(view, el("p", { className: "warn" }, error.message), el("button", { onclick: render }, "Try again")); }
 }
 window.addEventListener("hashchange", render);

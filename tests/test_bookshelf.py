@@ -71,7 +71,7 @@ def client(tmp_path):
     app.state.pipeline.runner = FakeRunner()
     app.state.pipeline.outliner = FakeOutliner()
     app.state.pipeline.library._get = fake_get
-    with TestClient(app, base_url="http://localhost", headers={"X-Bookshelf": "1"}) as c:
+    with TestClient(app, base_url="http://localhost", headers={"X-Bookshelf": "1", "X-Bookshelf-Version": "test"}) as c:
         c.con = app.state.pipeline.con
         yield c
 
@@ -269,7 +269,7 @@ def test_unfinished_photos_resume_after_restart(tmp_path):
         app.state.pipeline.runner = FakeRunner()
         app.state.pipeline.outliner = FakeOutliner()
         app.state.pipeline.library._get = fake_get
-        return app, TestClient(app, base_url="http://localhost", headers={"X-Bookshelf": "1"})
+        return app, TestClient(app, base_url="http://localhost", headers={"X-Bookshelf": "1", "X-Bookshelf-Version": "test"})
 
     app, client = open_app()
     reading, original = threading.Event(), app.state.pipeline.read
@@ -391,3 +391,14 @@ def test_region_shows_beyond_the_photo_edge(client, photo):
 def test_every_reply_names_the_code_version(client):
     versions = {client.get(path).headers["X-Bookshelf-Version"] for path in ("/", "/api/config", "/api/photos")}
     assert len(versions) == 1 and versions.pop()
+
+
+def test_page_loads_code_by_version(client):
+    reply = client.get("/")
+    assert f'app.js?v={reply.headers["X-Bookshelf-Version"]}"' in reply.text
+
+
+def test_page_too_old_to_update_itself_is_told_to_reload(client):
+    del client.headers["X-Bookshelf-Version"]
+    reply = client.get("/api/photos")
+    assert reply.status_code == 409 and "reload" in reply.json()["detail"]
