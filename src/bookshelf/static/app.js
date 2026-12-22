@@ -145,12 +145,13 @@ async function addPhotos(event) {
 const addButtons = primary => [
   filePicker(primary, addPhotos, { capture: "environment" }, "button primary"), filePicker("Choose photos", addPhotos, { multiple: true })];
 
-const DIRECTIONS = { left: "to the left", right: "to the right", top: "higher up", bottom: "lower down" };
+const DIRECTIONS = { left: "further left", right: "further right", top: "higher up", bottom: "lower down" };
+// Says what another photo would gain, not what to do: one may not be possible.
 function advice(photos) {
-  if (photos.some(p => p.job?.active && !p.books.length)) return "No need to wait: add the next one now. Let photos overlap by about a third so they can be joined.";
+  if (photos.some(p => p.job?.active && !p.books.length)) return "The next photo can be added now. Photos that overlap by about a third are joined, so a book cut off in one can be read from the other.";
   const [photo, side, count] = photos.flatMap(p => Object.entries(p.cut_sides).map(([side, n]) => [p, side, n])).sort((a, b) => b[2] - a[2])[0];
-  if (!count) return "Every book here is seen whole. Add the next shelf, or a closer photo of any that are hard to read.";
-  return `${plural(count, "book")} ${count === 1 ? "is" : "are"} cut off at the ${side}${photos.length > 1 ? ` of photo ${photo.id}` : ""}. Take one ${DIRECTIONS[side]}, keeping about a third of this photo in view so the two can be joined.`;
+  if (!count) return "Every book here is seen whole. Closer photos make small or faint titles easier to read.";
+  return `${plural(count, "book")} ${count === 1 ? "is" : "are"} cut off at the ${side}${photos.length > 1 ? ` of photo ${photo.id}` : ""}. A photo ${DIRECTIONS[side]}, overlapping this one by about a third, would show ${count === 1 ? "it" : "them"} whole.`;
 }
 function placeQuestion(photos, places) {
   const unplaced = photos.filter(p => !p.location.place_name);
