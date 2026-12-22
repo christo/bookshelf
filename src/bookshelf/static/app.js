@@ -3,7 +3,7 @@ const OTHER = "other", POLL_MS = 1500, NOTICE_MS = 5000, LOCATE_MS = 10000, SCAL
 const view = document.getElementById("view"), notice = document.getElementById("notice"), queueStrip = document.getElementById("queue");
 const pct = p => p == null ? "" : p > 0.99 ? ">99%" : p < 0.01 ? "<1%" : `${Math.round(p * 100)}%`;
 const LANES = { find: ["Outlining", "photo"], read: ["Reading", "book"], identify: ["Looking up", "book"] };
-const HOME = "home", PLACE_CHOICES = 4, QUEUE_SHOWN = 4;
+const HOME = "home", PLACE_CHOICES = 4, QUEUE_SHOWN = 4, MAP_ZOOM = 17;
 let config, uploading, queueTimer, timer, noticeTimer, visit = 0, shown = [], outdated = false;
 let version = new URL(import.meta.url).searchParams.get("v");
 
@@ -60,6 +60,8 @@ const SOURCES = { file: "saved in the photo file when it was taken", device: "fr
   upload: "assumed from when you uploaded it" };
 const sourceText = row => SOURCES[row.source] ?? "entered by you";
 const nearText = l => l.latitude == null ? "" : `${l.latitude.toFixed(4)}, ${l.longitude.toFixed(4)}${l.accuracy_m ? `, within about ${Math.round(l.accuracy_m)} m` : ""}`;
+const mapLink = l => el("a", { target: "_blank", rel: "noreferrer",
+  href: `https://www.openstreetmap.org/?mlat=${l.latitude}&mlon=${l.longitude}#map=${MAP_ZOOM}/${l.latitude}/${l.longitude}` }, "Show on map");
 const currentPosition = () => new Promise(resolve => window.isSecureContext && navigator.geolocation
   ? navigator.geolocation.getCurrentPosition(p => resolve(p.coords), () => resolve(null), { enableHighAccuracy: true, timeout: LOCATE_MS })
   : resolve(null));
@@ -346,7 +348,7 @@ async function photoView(id, bookId) {
         el("dl", { className: "facts" },
           el("dt", {}, "Taken"), el("dd", {}, whenText(photo.time), photo.time.taken_at ? el("div", { className: "soft" }, sourceText(photo.time)) : null),
           el("dt", {}, "Place"), el("dd", {}, photo.location.place_name || (photo.location.latitude == null ? "Unknown" : "Not named yet"),
-            photo.location.latitude == null ? null : el("div", { className: "soft" }, `${nearText(photo.location)} (${sourceText(photo.location)})`))),
+            photo.location.latitude == null ? null : el("div", { className: "soft" }, `${nearText(photo.location)} (${sourceText(photo.location)})`, el("div", {}, mapLink(photo.location))))),
         editor)));
   if (book) {
     const at = photo.books.findIndex(b => b.id === book.id), go = step => { const next = photo.books[at + step]; return el("button", { disabled: !next, onclick: () => { location.hash = `#/photo/${id}/${next.id}`; } }, step < 0 ? "Previous book" : "Next book"); };
