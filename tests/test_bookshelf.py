@@ -28,10 +28,12 @@ from bookshelf.openlibrary import (
     valid_isbn,
 )
 from bookshelf.outline import (
+    Outliner,
     blurs,
     distinct,
     fit_corners,
     in_order,
+    leftover,
     overlap,
     reading_order,
     straighten,
@@ -39,7 +41,7 @@ from bookshelf.outline import (
     visible,
     whole_books,
 )
-from bookshelf.pipeline import OUT_OF_FOCUS, Job, add_evidence
+from bookshelf.pipeline import OUT_OF_FOCUS, Job, add_evidence, outline_of
 from bookshelf.settings import load_settings as load_any_settings
 from bookshelf.setup import fetch, setup
 from bookshelf.web import create_app
@@ -517,6 +519,29 @@ def test_pieces_cut_off_by_the_edge_are_left_out_until_corrected(client, monkeyp
     assert len(client.get(f"/api/photos/{photo['id']}").json()["books"]) == 5
 
 
+def test_what_is_left_beside_a_spine_is_another_only_if_wide_enough():
+    pair = np.array([[100, 0], [200, 0], [220, 900], [120, 900]])
+    def share(left, right):
+        top, bottom = [100, 0], [120, 900]
+        return np.array([[top[0] + left, 0], [top[0] + right, 0], [bottom[0] + right, 900], [bottom[0] + left, 900]])
+    assert overlap(leftover(share(0, 50), pair), share(50, 100)) > 0.95
+    assert overlap(leftover(share(60, 100), pair), share(0, 60)) > 0.95
+    assert leftover(share(10, 90), pair) is None
+
+
+def test_two_thin_books_found_as_one_are_split_only_if_both_can_be_traced(monkeypatch):
+    def found(quad, score):
+        return {"quad": np.array(quad, float), "score": score, "tile": (0, 0, 1000, 1000), "traced": True}
+    outliner = Outliner(load_settings(ROOT), ROOT)
+    pair, one = found(box(400, 100, 500, 900), 0.8), found(box(400, 100, 450, 900), 0.2)
+    image = Image.new("RGB", (1000, 1000))
+    monkeypatch.setattr(outliner, "_trace", lambda _, books: [b.update(traced=True) for b in books])
+    split = distinct(whole_books([pair, one, *outliner._missed_beside(image, [pair, one])]), 0.3)
+    assert sorted(b["quad"][:, 0].min().round() for b in split) == [400, 450]
+    monkeypatch.setattr(outliner, "_trace", lambda _, books: [b.update(quad=pair["quad"], traced=True) for b in books])
+    assert outliner._missed_beside(image, [pair, one]) == []
+
+
 def test_repeated_characters_are_not_a_title(client, photo):
     book = photo["books"][0]["id"]
     add_evidence(client.con, book, "text", READ | {"title": "1" * 200}, "model:test")
@@ -785,7 +810,15 @@ def test_unsure_books_get_a_second_look_from_the_better_model(client, monkeypatc
     assert asked == [MODEL] * 2 + [SECOND] * 2
     books = client.get(f"/api/photos/{photo_id}").json()["books"]
     assert all(b["works"][0]["title"] == "Dune" and b["works"][0]["p"] >= belief.SURE for b in books)
-    assert client.app.state.pipeline.worth_a_second_look(photo_id) == []
+    pipeline = client.app.state.pipeline
+    assert pipeline.worth_a_second_look(photo_id) == []
+    monkeypatch.setattr(pipeline, "unsure", lambda _: True)
+    assert pipeline.worth_a_second_look(photo_id) == []
+    split, whole = (b["id"] for b in books)
+    run = client.con.execute("SELECT MAX(id) FROM model_run WHERE stage = 'find'").fetchone()[0]
+    for book, quad in ((split, box(0, 0, 50, 1000)), (whole, outline_of(client.con, whole))):
+        add_evidence(client.con, book, "outline", {"quad": quad}, "model:test", model_run_id=run)
+    assert pipeline.worth_a_second_look(photo_id) == [split]
 
 
 def test_unsure_books_are_looked_up_again_when_matching_improves(client, photo, monkeypatch):

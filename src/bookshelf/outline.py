@@ -14,7 +14,7 @@ from .setup import folder
 
 FINDER, TRACER = "rf-detr", "sam2.1"
 NAME = f"{FINDER}+{TRACER}"
-METHOD = "trace-then-choose-2"  # change when better outlines are worth redoing old photos for
+METHOD = "trace-then-choose-3"  # change when better outlines are worth redoing old photos for
 BOOK_CLASS = 84
 CANVAS, RING_TOLERANCE, MIN_RING_AREA = 1000, 2, 20  # on the 0-1000 scale outlines use
 # Measuring blur. Sizes are in pixels of a copy this long.
@@ -38,6 +38,7 @@ ROOM = 0.06  # clear space to leave around a book when tracing it, as a share of
 SIMILAR_LENGTH, SIMILAR_LEAN = 0.6, 0.98
 MIN_REACH, MIN_LUMP_FILL, SAME_WIDTH, MIN_PART_SCORE = 0.7, 0.5, 0.6, 0.4
 PROMPT_POINTS = (0.2, 0.5, 0.8)
+MIN_STRIP = 0.25  # as a share of the width of the outline it is left over from
 
 
 def area(quad) -> float:
@@ -180,6 +181,14 @@ def clearest(tiles: list[tuple], quad) -> tuple:
     return min(roomy, key=lambda t: t[2] - t[0]) if roomy else max(tiles, key=room)
 
 
+def close_up(quad, width: int, height: int) -> tuple[int, int, int, int]:
+    """A square view around an outline, with room to trace its edges."""
+    (x1, y1), (x2, y2) = np.min(quad, axis=0), np.max(quad, axis=0)
+    reach = max(x2 - x1, y2 - y1) * (0.5 + 2 * ROOM)
+    x, y = (x1 + x2) / 2, (y1 + y2) / 2
+    return max(0, int(x - reach)), max(0, int(y - reach)), min(width, int(x + reach)), min(height, int(y + reach))
+
+
 def runs_alongside(part, whole) -> bool:
     """Whether part reaches from one end of whole to the other, as one spine does within a row of them."""
     long_side = sides(part)[0]
@@ -197,6 +206,25 @@ def lump(book: dict, books: list[dict]) -> bool:
                 and all(shared_area(other["quad"], p["quad"]) < MOSTLY_COVERED / 2 * area(other["quad"]) for p in parts)):
             parts.append(other)
     return len(parts) > 1 and sum(area(p["quad"]) for p in parts) > MIN_LUMP_FILL * area(book["quad"])
+
+
+def lengthwise(quad) -> np.ndarray:
+    """Corners in turn, starting with a short edge."""
+    a, b, c, d = np.array(quad, dtype=float)
+    return np.array([b, c, d, a] if np.linalg.norm(a - b) > np.linalg.norm(b - c) else [a, b, c, d])
+
+
+def leftover(part, whole) -> np.ndarray | None:
+    """The strip of an outline beside a spine that takes up one side of it, if wide enough to be another spine."""
+    square = np.float32([[0, 0], [1, 0], [1, 1], [0, 1]])
+    flatten = cv2.getPerspectiveTransform(np.float32(lengthwise(whole)), square)
+    across = np.sort(cv2.perspectiveTransform(np.float32(part)[None], flatten)[0][:, 0])
+    near, far = np.clip([across[:2].mean(), across[2:].mean()], 0, 1)
+    left, right = (0, near) if near > 1 - far else (far, 1)
+    if right - left < MIN_STRIP:
+        return None
+    strip = np.float32([[left, 0], [right, 0], [right, 1], [left, 1]])
+    return cv2.perspectiveTransform(strip[None], np.linalg.inv(flatten))[0]
 
 
 def fragment(book: dict, books: list[dict]) -> bool:
@@ -323,6 +351,7 @@ class Outliner:
         with self.torch.no_grad():
             books = whole_books(pooled(self._find(image)))
             self._trace(image, books)
+            books += self._missed_beside(image, books)
         return [{"quad": in_order(b["quad"]), "score": round(b["score"], 3), "traced": b["traced"]}
                 for b in reading_order(distinct(whole_books(books), self.config["min_support"]))]
 
@@ -346,6 +375,28 @@ class Outliner:
                         books.append({"quad": quad, "score": float(tile_scores[i]) * fitted[1], "tile": tile,
                                       "traced": False})
         return books
+
+    def _missed_beside(self, image, books: list[dict]) -> list[dict]:
+        """Two thin books are often found as one, plus only one of the two. If that one and what is left over can each be
+        traced by themselves, both are returned, as sure as the pair was, so that they replace it."""
+        pairs = []
+        for whole in (b for b in books if b["score"] >= self.config["min_support"]):
+            for part in books:
+                if inside(part["quad"], whole["quad"]) and runs_alongside(part["quad"], whole["quad"]):
+                    strip = leftover(part["quad"], whole["quad"])
+                    if strip is not None:
+                        tile = close_up(whole["quad"], *image.size)
+                        pairs.append((whole, [{"quad": quad, "score": whole["score"], "tile": tile, "traced": False}
+                                              for quad in (part["quad"], strip)]))
+        self._trace(image, [half for _, halves in pairs for half in halves])
+        return [half for whole, halves in pairs if self._make_up(halves, whole) for half in halves]
+
+    @staticmethod
+    def _make_up(halves: list[dict], whole: dict) -> bool:
+        """Whether two outlines are separate spines that together are the whole."""
+        one, other = (half["quad"] for half in halves)
+        return (all(h["traced"] and inside(h["quad"], whole["quad"]) and runs_alongside(h["quad"], whole["quad"]) for h in halves)
+                and shared_area(one, other) < MOSTLY_COVERED / 2 * min(area(one), area(other)))
 
     def _trace(self, image, books: list[dict]) -> None:
         by_tile: dict[tuple, list[dict]] = {}
@@ -375,8 +426,6 @@ class Outliner:
     @staticmethod
     def _along(quad, fraction: float) -> list[float]:
         """A point on the line down the middle of a spine."""
-        a, b, c, d = np.array(quad)
-        if np.linalg.norm(a - b) > np.linalg.norm(b - c):
-            a, b, c, d = b, c, d, a
+        a, b, c, d = lengthwise(quad)
         start, end = (a + b) / 2, (c + d) / 2
         return (start + (end - start) * fraction).tolist()

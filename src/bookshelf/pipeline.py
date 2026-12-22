@@ -274,12 +274,14 @@ class Pipeline:
 
     def unread(self, photo_id: int) -> list[int]:
         """Books never read, or whose outline has clearly changed since."""
-        def changed(sighting_id):
-            read = self.con.execute("SELECT MAX(created_at) FROM model_run WHERE sighting_id = ? AND stage = 'read' AND "
-                                    "error IS NULL", (sighting_id,)).fetchone()[0]
-            return read is None or overlap(outline_of(self.con, sighting_id, read),
-                                           outline_of(self.con, sighting_id)) < BARELY_MOVED
-        return [s for s in sightings_of(self.con, photo_id) if changed(s)]
+        return [s for s in sightings_of(self.con, photo_id) if (read := self._read_at(s)) is None or self._moved(s, read)]
+
+    def _read_at(self, sighting_id: int, model: str | None = None) -> str | None:
+        return self.con.execute("SELECT MAX(created_at) FROM model_run WHERE sighting_id = ? AND stage = 'read' AND error IS "
+                                "NULL AND model = COALESCE(?, model)", (sighting_id, model)).fetchone()[0]
+
+    def _moved(self, sighting_id: int, since: str) -> bool:
+        return overlap(outline_of(self.con, sighting_id, since), outline_of(self.con, sighting_id)) < BARELY_MOVED
 
     def unidentified(self, photo_id: int) -> list[int]:
         """Books with no belief, read since the last one, or left unsure by an older way of matching."""
@@ -303,7 +305,7 @@ class Pipeline:
         return not found and not not_a_book and belief.answer(self.con, sighting_id) is None
 
     def worth_a_second_look(self, photo_id: int) -> list[int]:
-        """Unsure books the second model has not tried yet, if there is one."""
+        """Unsure books the second model has not tried yet as they are now outlined, if there is one."""
         model = self.settings["second_model"]
         if not model or model == self.settings["default_model"] or not self.runner.available(model):
             return []
@@ -311,7 +313,10 @@ class Pipeline:
             "SELECT DISTINCT sighting_id FROM model_run r WHERE photo_id = ? AND stage = 'identify' AND model = ? AND NOT EXISTS (SELECT 1 "
             "FROM evidence WHERE subject_type = 'sighting' AND subject_id = r.sighting_id AND model_run_id IS NULL AND "
             "type IN ('outline', ?) AND created_at > r.created_at)", (photo_id, model, belief.COVERED_BY))}
-        return [s for s in sightings_of(self.con, photo_id) if s not in tried and self.unsure(s)]
+        def stale(sighting_id):
+            read = self._read_at(sighting_id, model)
+            return read is not None and self._moved(sighting_id, read)
+        return [s for s in sightings_of(self.con, photo_id) if (s not in tried or stale(s)) and self.unsure(s)]
 
     def remaining_stages(self, photo_id: int) -> list[str]:
         """What this photo still needs: work the app was closed during, or outlines or shelf links from an older method."""
