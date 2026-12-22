@@ -22,4 +22,5 @@ The milestones are in [SPEC.md](SPEC.md). This list is for smaller things found 
 - [ ] Places with the same rough name share one type, and cannot be told apart without coordinates
 - [ ] Look magazines up in a catalogue of periodicals (Open Library lists only books)
 - [ ] The better model sometimes makes up a famous book for a spine nobody can read. Caught only if the first model read no title
+- [ ] Volumes of one work share a title, so a set looks like copies of one book
 - [ ] Percentages are not yet calibrated against real accuracy
