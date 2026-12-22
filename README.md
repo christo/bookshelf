@@ -46,6 +46,14 @@ Do not use `tailscale funnel`: that is public, and the app has no login. Undo wi
 
 Text read from spines, and ISBNs, go to Open Library. Photos never do. Turn lookups off in `settings.toml`.
 
+Google Books can fill gaps in Open Library. It is off until you add an API key to `settings.local.toml`, which git
+ignores. It then also receives text and ISBNs that Open Library could not match:
+
+```toml
+[google_books]
+api_key = "..."
+```
+
 ## Where things are
 
 | | |

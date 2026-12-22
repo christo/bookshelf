@@ -3,6 +3,7 @@
 import functools
 import hashlib
 import io
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -20,7 +21,7 @@ def store(root: Path, data: bytes) -> str:
     path = file_path(root, digest)
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        partial = path.with_suffix(".partial")
+        partial = path.with_suffix(f".{uuid.uuid4().hex}.partial")  # identical images may be stored at once
         partial.write_bytes(data)
         partial.rename(path)
     return digest

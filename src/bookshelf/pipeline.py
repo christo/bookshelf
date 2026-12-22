@@ -1,6 +1,7 @@
 """Find books in a photo, read each one, then identify it. Each stage can be rerun alone."""
 
 import json
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -13,13 +14,18 @@ from PIL import Image
 
 from . import belief, db, photos
 from .llama import Runner
-from .openlibrary import OpenLibrary, save_work
+from .openlibrary import GOOD_MATCH, OpenLibrary, save_as_read, save_work, searchable
 from .outline import NAME, Outliner, area, in_order, overlap, straighten
 
 STAGES = ("find", "read", "identify")
 SAME_OUTLINE_OVERLAP = 0.35
 CROP_MARGIN = 0.02
 UNMATCHED_SCORE = 0.6
+MIN_CANDIDATE_SCORE = 0.6
+AS_READ_SCORE, AS_READ_NO_AUTHOR_SCORE = 0.7, 0.65
+EDGE = 8  # outlines this close to the photo's edge may be cut off by it
+MAX_PARTIAL_LENGTH = 0.5  # as a share of the typical whole book in the same photo
+STUTTER = re.compile(r"(.{1,4}?)\1{9,}", re.DOTALL)  # a model stuck repeating itself, not text on a book
 MIN_OUTLINE_AREA = 20
 MAX_TEXT = 200
 
@@ -62,7 +68,42 @@ def all_sightings(con: db.Database, photo_id: int) -> list[int]:
     return [r["id"] for r in con.execute("SELECT id FROM sighting WHERE photo_id = ? ORDER BY id", (photo_id,))]
 
 
+def last_read(con: db.Database, sighting_id: int, source: str | None = None) -> tuple[int, dict] | None:
+    """The latest text evidence and its fields, leaving out fields where the model only repeated itself."""
+    row = con.execute("SELECT id, value FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND "
+                      "type = 'text' AND source = COALESCE(?, source) ORDER BY id DESC LIMIT 1", (sighting_id, source)).fetchone()
+    if not row:
+        return None
+    return row["id"], {k: "" if isinstance(v, str) and STUTTER.search(v) else v for k, v in json.loads(row["value"]).items()}
+
+
+def partial(outlines: dict[int, list], width: int, height: int) -> set[int]:
+    """Short pieces cut off by the photo's edge, usually from the shelves above and below."""
+    def length(quad):
+        points = np.array(quad) * [width, height] / photos.OUTLINE_SCALE
+        return max(np.linalg.norm(points[0] - points[1]), np.linalg.norm(points[1] - points[2]))
+    at_edge = {s for s, quad in outlines.items() if np.min(quad) <= EDGE or np.max(quad) >= photos.OUTLINE_SCALE - EDGE}
+    whole = [length(quad) for s, quad in outlines.items() if s not in at_edge]
+    if not whole:
+        return set()
+    return {s for s in at_edge if length(outlines[s]) < MAX_PARTIAL_LENGTH * np.median(whole)}
+
+
+def split_sightings(con: db.Database, photo_id: int) -> tuple[list[int], list[int]]:
+    """Books to work on, and partial ones to leave out unless a person has touched them."""
+    found = latest_sightings(con, photo_id)
+    photo = con.execute("SELECT width, height FROM photo WHERE id = ?", (photo_id,)).fetchone()
+    cut = partial({s: outline_of(con, s) for s in found}, photo["width"], photo["height"])
+    cut = {s for s in cut if not con.execute("SELECT 1 FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? "
+                                             "AND model_run_id IS NULL", (s,)).fetchone()}
+    return [s for s in found if s not in cut], sorted(cut)
+
+
 def sightings_of(con: db.Database, photo_id: int) -> list[int]:
+    return split_sightings(con, photo_id)[0]
+
+
+def latest_sightings(con: db.Database, photo_id: int) -> list[int]:
     """Books outlined by the latest run, plus any a person has touched. Older outlines stay stored but are not shown."""
     return [r["id"] for r in con.execute(
         "SELECT id FROM sighting s WHERE photo_id = ? AND EXISTS (SELECT 1 FROM evidence e WHERE "
@@ -127,7 +168,7 @@ class Pipeline:
         self.crops = root / settings["data_dir"] / "crops"
         self.runner = Runner(settings, root)
         self.outliner = Outliner(settings, root)
-        self.library = OpenLibrary(con, settings["lookup"])
+        self.library = OpenLibrary(con, settings["lookup"], settings["google_books"])
         self.stopping = threading.Event()
 
     def stop(self) -> None:
@@ -260,15 +301,14 @@ class Pipeline:
     def identify(self, photo_id: int, sighting_id: int, model: str) -> None:
         self._check_running()
         source = f"model:{model}"
-        row = self.con.execute("SELECT id, value FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND "
-                               "type = 'text' AND source = ? ORDER BY id DESC LIMIT 1", (sighting_id, source)).fetchone()
-        if not row:
+        read = last_read(self.con, sighting_id, source)
+        if not read:
             belief.revise(self.con, sighting_id)
             return
-        seen = json.loads(row["value"])
+        text_id, seen = read
         title, author = seen["title"].strip(), seen["author"].strip()
         started, version = time.monotonic(), self.runner.version(model)
-        fields = {"method": "open library search", "photo_id": photo_id, "sighting_id": sighting_id}
+        fields = {"method": "catalogue search", "photo_id": photo_id, "sighting_id": sighting_id}
         try:
             docs = self.library.search(title, author) if title else []
         except (httpx.HTTPError, RuntimeError) as error:
@@ -276,8 +316,12 @@ class Pipeline:
             belief.revise(self.con, sighting_id)
             return
         run = self._record("identify", model, version, started, raw_output=docs, **fields)
-        candidates = [({"work_id": save_work(self.con, d)}, round(d["score"], 4)) for d in docs]
+        candidates = [({"work_id": save_work(self.con, d)}, round(d["score"], 4))
+                      for d in docs if d["score"] >= MIN_CANDIDATE_SCORE]
+        if searchable(title) and all(score < GOOD_MATCH for _, score in candidates):
+            candidates.append(({"work_id": save_as_read(self.con, title, author)},
+                               AS_READ_SCORE if author else AS_READ_NO_AUTHOR_SCORE))
         for value, score in candidates or [({belief.OTHER: True}, UNMATCHED_SCORE)]:
             evidence_id = add_evidence(self.con, sighting_id, "work", value, source, raw_score=score, model_run_id=run)
-            db.insert(self.con, "evidence_link", evidence_id=evidence_id, based_on_evidence_id=row["id"])
+            db.insert(self.con, "evidence_link", evidence_id=evidence_id, based_on_evidence_id=text_id)
         belief.revise(self.con, sighting_id)

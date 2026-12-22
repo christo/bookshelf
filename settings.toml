@@ -35,6 +35,11 @@ min_interval_s = 1.0
 parallel = 6
 max_candidates = 5
 
+[google_books]
+# Asked only about books Open Library lacks, and only if a key is set. Put your key in settings.local.toml, never here.
+url = "https://www.googleapis.com/books/v1/"
+api_key = ""
+
 # Models are not in git. `uv run bookshelf setup` downloads the ones marked required into models/<name>/,
 # and `uv run bookshelf setup <name>` fetches any other. Each file is checked against its sha256.
 

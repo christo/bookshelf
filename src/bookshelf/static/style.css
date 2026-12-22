@@ -29,6 +29,7 @@ button.primary, .button.primary { background: var(--accent); border-color: var(-
 .photo polygon { fill: transparent; stroke: #fff; stroke-width: 2; vector-effect: non-scaling-stroke; cursor: pointer; }
 .photo polygon.sure { stroke: #35e0ae; } .photo polygon.unsure { stroke: #ffc24b; }
 .photo polygon.on { stroke-width: 5; fill: rgb(255 255 255 / .18); } 
+h1, p, .candidate, ol.books { overflow-wrap: anywhere; }
 ol.books { list-style: none; padding: 0; margin: 0; }
 ol.books button { width: 100%; justify-content: space-between; gap: .8rem; text-align: left; border-width: 0 0 1px; border-radius: 0; background: none; }
 ol.books button[aria-current=true] { background: var(--card); box-shadow: inset 4px 0 var(--accent); }

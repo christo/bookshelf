@@ -1,6 +1,7 @@
-"""Look up works and editions in Open Library. Only text and ISBNs are sent."""
+"""Look up works and editions in Open Library, then Google Books. Only text and ISBNs are sent."""
 
 import json
+import logging
 import re
 import threading
 import time
@@ -12,11 +13,28 @@ from . import db
 
 SEARCH_FIELDS = "key,title,subtitle,author_key,author_name,first_publish_year,edition_count"
 TITLE_SHARE = 0.7
-NO_AUTHOR_FACTOR = 0.85
+SURNAME_SHARE = 0.65
+SURNAME_ONLY = 0.8
+FIRST_NAME_ONLY = 0.6
+SAME_WORD = 0.8
+WORD_SHARE = 0.3
+MAX_AUTHOR_LIFT = 0.05  # the right author cannot make up for the wrong title
+SAME_TITLE = 0.9
+BOTH_MATCH = 0.95
+SAME_NAME = 0.5  # below this, two names belong to different people
+OTHER_AUTHOR_FACTOR = 0.6
+# With no author to compare, a title alone is weaker evidence, and a one-word title weaker still.
+NO_AUTHOR_FACTOR, NO_AUTHOR_SHORT_TITLE_FACTOR = 0.85, 0.7
+MIN_TITLE_LENGTH = 3
+MIN_FUZZY_LENGTH = 4
+FORMAT_WORDS = re.compile(
+    r"\W*\b(cd|lp|mp3|audio ?book|large print|(un)?abridged|export|\d+-copy .*display)\b\W*$", re.IGNORECASE)
+GOOGLE_PAUSE_S = 3600
 TIMEOUT_S = 25
 MIN_NAME_LENGTH = 2
 NOT_FOUND = "null"
 GOOD_MATCH = 0.8
+AS_READ = "read:"  # marks works that no catalogue has confirmed
 
 
 def valid_isbn(text: str) -> str | None:
@@ -28,37 +46,108 @@ def valid_isbn(text: str) -> str | None:
     return None
 
 
+def ratio(a: str, b: str) -> float:
+    return fuzz.ratio(a, b, processor=utils.default_process) / 100
+
+
+def bare(title: str) -> str:
+    """A title without its leading article, which catalogues often leave out."""
+    return re.sub(r"^(the|an?)\s+(?=\S)|,\s*(the|an?)$", "", title.strip(), flags=re.IGNORECASE)
+
+
+def searchable(title: str) -> bool:
+    return sum(c.isalnum() for c in title) >= MIN_TITLE_LENGTH
+
+
+def words_of(name: str) -> list[str]:
+    if "," in name:
+        name = " ".join(reversed(name.split(",", 1)))
+    return [w for w in utils.default_process(name).split() if w != "and"]
+
+
+def name_score(read: str, name: str) -> float:
+    """How well a name read from a spine fits a catalogue name, allowing for misread letters and initials."""
+    seen, known = words_of(read), words_of(name)
+    if not seen or not known:
+        return 0.0
+
+    def best(word: str) -> float:
+        return max(1.0 if 1 in (len(word), len(s)) and s[0] == word[0] else fuzz.ratio(word, s) / 100 for s in seen)
+    surname = max(fuzz.ratio(known[-1], s) / 100 for s in seen)
+    given = max(map(best, known[:-1]), default=SURNAME_ONLY)
+    if len(seen) == 1:
+        return max(surname, given * FIRST_NAME_ONLY) if surname < SAME_WORD else surname
+    score = SURNAME_SHARE * surname + (1 - SURNAME_SHARE) * given
+    return score if given >= SAME_NAME else score * OTHER_AUTHOR_FACTOR
+
+
+def author_score(read: str, names: list[str]) -> float:
+    """Spines often give several authors, or only surnames: full marks if every word read belongs to some author."""
+    seen, known = words_of(read), [w for name in names for w in words_of(name)]
+    if len(seen) > 1 and all(max(fuzz.ratio(s, k) / 100 for k in known or [""]) >= SAME_WORD for s in seen):
+        return 1.0
+    return max(name_score(read, n) for n in names)
+
+
+def shared_words(title: str, other: str) -> float:
+    """The share of words in a title that also appear, roughly, in another: 'Executive Power' is not 'Executive Orders'."""
+    seen, known = (utils.default_process(t).split() for t in (title, other))
+    return sum(any(fuzz.ratio(s, k) / 100 >= SAME_WORD for k in known) for s in seen) / max(len(seen), 1)
+
+
 def similarity(title: str, author: str, doc: dict) -> float:
-    def ratio(a, b):
-        return fuzz.ratio(a, b, processor=utils.default_process) / 100
-    short = doc.get("title", "")
-    full = f"{short} {doc.get('subtitle', '')}"
-    title_score = max(ratio(title, short), ratio(title, full), ratio(re.split(r"[:(]", title)[0], short))
-    if not author:
-        return title_score * NO_AUTHOR_FACTOR
+    title, short = bare(title), FORMAT_WORDS.sub("", bare(doc.get("title", "")))
+    title_score = max(ratio(title, short), ratio(title, f"{short} {doc.get('subtitle') or ''}"),
+                      ratio(re.split(r"[:(]", title)[0], short))
+    title_score *= 1 - WORD_SHARE + WORD_SHARE * shared_words(title, f"{short} {doc.get('subtitle') or ''}")
     names = doc.get("author_name", [])
-    author_score = max((fuzz.partial_token_set_ratio(author, n, processor=utils.default_process) / 100 for n in names),
-                       default=0)
-    return TITLE_SHARE * title_score + (1 - TITLE_SHARE) * author_score
+    if not author or not names:
+        return title_score * (NO_AUTHOR_FACTOR if len(title.split()) > 1 else NO_AUTHOR_SHORT_TITLE_FACTOR)
+    author_part = author_score(author, names)
+    score = min(TITLE_SHARE * title_score + (1 - TITLE_SHARE) * author_part, title_score + MAX_AUTHOR_LIFT)
+    return score if author_part >= SAME_NAME else score * OTHER_AUTHOR_FACTOR
+
+
+def plain_title(title: str) -> str:
+    """A title without its article or words that only describe the format."""
+    return utils.default_process(FORMAT_WORDS.sub("", bare(title)))
 
 
 def same_work(title: str, authors: str, other_title: str, other_authors: str) -> bool:
     """Open Library often holds several records of one work: same title, and an author's name in common."""
     def names(text):
         return {word for word in utils.default_process(text).split() if len(word) > MIN_NAME_LENGTH}
-    return utils.default_process(title) == utils.default_process(other_title) and bool(names(authors) & names(other_authors))
+    return plain_title(title) == plain_title(other_title) and bool(names(authors) & names(other_authors))
 
 
 def authors_of(doc: dict) -> str:
     return ", ".join(doc.get("author_name", []))
 
 
-class OpenLibrary:
-    def __init__(self, con, settings: dict):
+def merged(docs: list[dict]) -> list[dict]:
+    """Best first, with one record per work, since records often differ only in spelling, format or a missing author."""
+    def same(a: dict, b: dict) -> bool:
+        title, other = plain_title(a["title"]), plain_title(b["title"])
+        if title == other:
+            return (not (authors_of(a) and authors_of(b)) or min(a["score"], b["score"]) >= BOTH_MATCH
+                    or same_work(a["title"], authors_of(a), b["title"], authors_of(b)))
+        return (re.findall(r"\d+", title) == re.findall(r"\d+", other) and fuzz.ratio(title, other) / 100 >= SAME_TITLE
+                and author_score(authors_of(a), b.get("author_name") or [""]) >= SAME_WORD)
+    distinct: list[dict] = []
+    for doc in sorted(docs, key=lambda d: (-d["score"], -d.get("edition_count", 0))):
+        if not any(same(doc, d) for d in distinct):
+            distinct.append(doc)
+    return distinct
+
+
+class Catalogue:
+    """An online catalogue whose replies are kept, and which is asked gently."""
+
+    def __init__(self, con, settings: dict, url: str, headers: dict):
         self.con = con
         self.config = settings
-        self.client = httpx.Client(base_url=settings["url"], timeout=TIMEOUT_S, follow_redirects=True,
-                                   headers={"User-Agent": settings["user_agent"]})
+        self.client = httpx.Client(base_url=url, timeout=TIMEOUT_S, follow_redirects=True,
+                                   headers={"User-Agent": settings["user_agent"]} | headers)
         self.lock = threading.Lock()
         self.next_start = 0.0
 
@@ -91,29 +180,87 @@ class OpenLibrary:
             self.next_start = start + self.config["min_interval_s"]
         time.sleep(max(0, start - time.monotonic()))
 
-    def search(self, title: str, author: str = "") -> list[dict]:
-        """Best matches first, each with a 'score' from 0 to 1."""
-        limit = self.config["max_candidates"] * 2
-        attempts = [{"title": title, "author": author}] if author else []
-        attempts += [{"q": f"{title} {author}".strip()}, {"title": re.split(r"[:(]", title)[0]}]
-        found: dict[str, dict] = {}
-        for params in attempts:
-            body = self._get("/search.json", **params, fields=SEARCH_FIELDS, limit=limit) or {}
-            for doc in body.get("docs", []):
-                found.setdefault(doc["key"], doc | {"score": similarity(title, author, doc)})
-            if any(d["score"] > GOOD_MATCH for d in found.values()):
-                break
-        distinct: list[dict] = []
-        for doc in sorted(found.values(), key=lambda d: (-d["score"], -d.get("edition_count", 0))):
-            if not any(same_work(doc["title"], authors_of(doc), d["title"], authors_of(d)) for d in distinct):
-                distinct.append(doc)
-        return distinct[: self.config["max_candidates"]]
+
+class GoogleBooks(Catalogue):
+    """Used only for what Open Library lacks, and only if an API key is set."""
+
+    def __init__(self, con, settings: dict, google: dict):
+        # The key goes in a header so that it never appears in saved queries or error messages.
+        super().__init__(con, settings, google["url"], {"X-goog-api-key": google["api_key"]})
+        self.enabled = bool(google["api_key"])
+        self.paused_until = 0.0
+
+    def volumes(self, query: str) -> list[dict]:
+        if not self.enabled or time.monotonic() < self.paused_until:
+            return []
+        try:
+            body = self._get("volumes", q=query, printType="books", maxResults=self.config["max_candidates"]) or {}
+        except httpx.HTTPError as error:
+            self.paused_until = time.monotonic() + GOOGLE_PAUSE_S
+            logging.warning("Google Books is paused for an hour: %r", error)
+            return []
+        return [v for v in body.get("items", []) if v["volumeInfo"].get("title")]
+
+    @staticmethod
+    def as_work(volume: dict) -> dict:
+        info = volume["volumeInfo"]
+        year = re.match(r"\d{4}", info.get("publishedDate", ""))
+        return {"key": f"google:{volume['id']}", "title": info["title"], "subtitle": info.get("subtitle", ""),
+                "author_name": info.get("authors", []), "first_publish_year": int(year[0]) if year else None}
+
+    def search(self, title: str, author: str) -> list[dict]:
+        return [self.as_work(v) for v in self.volumes(f"{title} {author}".strip())]
 
     def by_isbn(self, isbn: str) -> tuple[dict, dict] | None:
-        """Return (work, edition), or None if Open Library does not have it."""
+        for volume in self.volumes(f"isbn:{isbn}"):
+            info, work = volume["volumeInfo"], self.as_work(volume)
+            if isbn in [i["identifier"] for i in info.get("industryIdentifiers", [])]:
+                return work, {"key": work["key"], "title": work["title"], "publish_date": info.get("publishedDate"),
+                              "publishers": [info["publisher"]] if info.get("publisher") else []}
+        return None
+
+
+class OpenLibrary(Catalogue):
+    def __init__(self, con, settings: dict, google: dict):
+        super().__init__(con, settings, settings["url"], {})
+        self.google = GoogleBooks(con, settings, google)
+
+    @staticmethod
+    def attempts(title: str, author: str) -> list[dict]:
+        """Searches from strict to forgiving. A word followed by ~ also matches similar spellings."""
+        short = bare(re.split(r"[:(]", title)[0])
+        words = [w for w in utils.default_process(short).split() if len(w) >= MIN_FUZZY_LENGTH]
+        surname = (utils.default_process(author).split() or [""])[-1]
+        fuzzy = " ".join(f"{w}~" for w in words)
+        tries = [{"title": bare(title), "author": author}] if author else []
+        tries += [{"title": short}, {"q": f"{bare(title)} {author}".strip()}]
+        if len(words) > 1 or (words and author):
+            tries.append({"q": f"title:({fuzzy})" + (f" author:({surname}~)" if len(surname) >= MIN_FUZZY_LENGTH else "")})
+        return tries
+
+    def search(self, title: str, author: str = "") -> list[dict]:
+        """Best matches first, each with a 'score' from 0 to 1."""
+        if not searchable(title):
+            return []
+        found: dict[str, dict] = {}
+
+        def add(docs):
+            for doc in docs:
+                found.setdefault(doc["key"], doc | {"score": similarity(title, author, doc)})
+            return any(d["score"] > GOOD_MATCH for d in found.values())
+        for params in self.attempts(title, author):
+            body = self._get("/search.json", **params, fields=SEARCH_FIELDS, limit=self.config["max_candidates"] * 2)
+            if add((body or {}).get("docs", [])):
+                break
+        else:
+            add(self.google.search(title, author))
+        return merged(list(found.values()))[: self.config["max_candidates"]]
+
+    def by_isbn(self, isbn: str) -> tuple[dict, dict] | None:
+        """Return (work, edition), or None if no catalogue has it."""
         edition = self._get(f"/isbn/{isbn}.json")
         if not edition:
-            return None
+            return self.google.by_isbn(isbn)
         docs = (self._get("/search.json", q=f"isbn:{isbn}", fields=SEARCH_FIELDS, limit=1) or {}).get("docs", [])
         if docs:
             return docs[0], edition
@@ -129,6 +276,12 @@ def save_work(con, doc: dict) -> int:
     con.execute("INSERT OR IGNORE INTO work (title, authors, first_year, external_id) VALUES (?, ?, ?, ?)",
                 (doc["title"], authors_of(doc), doc.get("first_publish_year"), doc["key"]))
     return con.execute("SELECT id FROM work WHERE external_id = ?", (doc["key"],)).fetchone()["id"]
+
+
+def save_as_read(con, title: str, author: str) -> int:
+    """Keep a book known only from its spine, so it can be shown and confirmed like any other."""
+    key = f"{AS_READ}{utils.default_process(title)}|{utils.default_process(author)}"
+    return save_work(con, {"key": key, "title": title, "author_name": [author] if author else []})
 
 
 def save_edition(con, work_id: int, doc: dict, isbn: str) -> int:

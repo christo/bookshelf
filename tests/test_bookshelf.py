@@ -14,9 +14,9 @@ from fastapi.testclient import TestClient
 from PIL import ExifTags, Image, ImageDraw
 
 from bookshelf import belief, db
-from bookshelf.openlibrary import OpenLibrary, save_work, valid_isbn
+from bookshelf.openlibrary import GoogleBooks, OpenLibrary, merged, save_work, similarity, valid_isbn
 from bookshelf.outline import distinct, in_order, overlap, reading_order, straighten, tiles
-from bookshelf.pipeline import Job
+from bookshelf.pipeline import Job, add_evidence
 from bookshelf.settings import load_settings as load_any_settings
 from bookshelf.setup import fetch, setup
 from bookshelf.web import create_app
@@ -129,7 +129,7 @@ def test_second_model_changes_probability(client, photo):
 
 def test_user_outweighs_model_and_can_change_their_mind(client, photo):
     book = photo["books"][0]
-    dune, messiah = (next(int(w["candidate"]) for w in book["works"] if w.get("title") == t) for t in ("Dune", "Dune Messiah"))
+    dune, messiah = int(book["works"][0]["candidate"]), save_work(client.con, MESSIAH)
     assert verdict(client, book, work_id=messiah)["works"][0]["title"] == "Dune Messiah"
     assert verdict(client, book, work_id=dune)["works"][0]["title"] == "Dune"
     assert verdict(client, book, cannot_tell=True)["works"][0]["candidate"] == belief.OTHER
@@ -223,7 +223,7 @@ def test_lookups_are_kept_and_reused(tmp_path):
     db.initialise(con, "Tester")
     config = load_settings(ROOT)["lookup"] | {"min_interval_s": 0}
     for _ in range(2):  # the second round stands for a restart
-        library = OpenLibrary(con, config)
+        library = OpenLibrary(con, config, load_settings(ROOT)["google_books"])
         library.client = httpx.Client(base_url=config["url"], transport=httpx.MockTransport(reply))
         assert library.search("Dune", "Frank Herbert")[0]["key"] == DUNE["key"]
         assert library.by_isbn(ISBN) is None
@@ -402,3 +402,82 @@ def test_page_too_old_to_update_itself_is_told_to_reload(client):
     del client.headers["X-Bookshelf-Version"]
     reply = client.get("/api/photos")
     assert reply.status_code == 409 and "reload" in reply.json()["detail"]
+
+
+def test_scores_need_the_right_author_but_forgive_misreadings():
+    def score(title, author, found, *names):
+        return similarity(title, author, {"title": found, "author_name": list(names)})
+    assert score("THE ECONOMY OF ALGORITHMS", "Marek Kowalikiewicz", "Economy of Algorithms", "Marek Kowalkiewicz") > 0.95
+    assert score("My Last Duchess", "Gloisa James", "My Last Duchess", "Eloisa James") > 0.95
+    assert score("Crash", "J.G. BALLARD", "Crash", "James Graham Ballard") > 0.95
+    assert score("Think before you think", "Adrian Owen", "Think Before You Think", "Stafford Beer") < 0.6
+    assert score("Emma", "Peter James", "Emma", "Eloisa James") < 0.6
+    assert score("Beautiful Code", "Oram & Wilson", "Beautiful Code", "Andy Oram", "Greg Wilson") > 0.95
+    assert score("Executive Power", "Tom Clancy", "Executive Orders", "Tom Clancy") < 0.8
+    assert 0.8 < score("The Origins of Efficiency", "Brian Potter", "The Origins of Efficiency") < 0.9
+
+
+def test_formats_and_records_without_an_author_join_the_same_work():
+    docs = [{"key": str(i), "title": t, "author_name": a, "score": s} for i, (t, a, s) in enumerate([
+        ("Blue Christmas", ["Mary Kay Andrews"], 1.0), ("Blue Christmas CD", ["Mary Kay Andrews"], 0.93),
+        ("Blue Christmas", [], 0.85), ("Blue Christmas", ["Someone Else"], 0.5),
+        ("Blue Cristmas", ["Mary K Andrews"], 0.9), ("Blue Christmas 2", ["Mary Kay Andrews"], 0.9)])]
+    assert sorted(d["key"] for d in merged(docs)) == ["0", "3", "5"]
+
+
+def test_unmatched_book_is_shown_as_read_and_can_be_confirmed(client, monkeypatch):
+    monkeypatch.setattr(client.app.state.pipeline.library, "_get", lambda *a, **k: {"docs": []})
+    photo = finished(client, client.post("/api/photos", files={"file": png("orange")}).json()["id"])
+    best = photo["books"][0]["works"][0]
+    assert best["title"] == "Dune" and "not in the catalogue" in best["detail"] and best["p"] < 0.8
+    after = client.post(f"/api/sightings/{photo['books'][0]['id']}/verdict",
+                        json={"kind": "work", "work_id": int(best["candidate"])}).json()
+    assert after["works"][0]["candidate"] == best["candidate"] and after["works"][0]["p"] > 0.95
+
+
+def test_google_books_fills_gaps_only_with_a_key(tmp_path):
+    asked = []
+
+    def reply(request):
+        asked.append(request)
+        return httpx.Response(200, json={"items": [{"id": "g1", "volumeInfo": {
+            "title": "Users", "authors": ["Beeban Kidron"], "publishedDate": "2026-01"}}]})
+    con = db.Database(tmp_path / "test.sqlite")
+    db.initialise(con, "Tester")
+    config = load_settings(ROOT)
+    for key, expected in (("", []), ("secret", ["google:g1"])):
+        library = OpenLibrary(con, config["lookup"] | {"min_interval_s": 0}, config["google_books"] | {"api_key": key})
+        library.client = httpx.Client(base_url="http://x", transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, json={"docs": []})))
+        library.google.client = httpx.Client(base_url="http://g/v1/", transport=httpx.MockTransport(reply),
+                                             headers=library.google.client.headers)
+        assert [d["key"] for d in library.search("USERS", "BEEBAN KIDRON")] == expected
+    assert len(asked) == 1 and "secret" not in str(asked[0].url)
+    assert not con.execute("SELECT 1 FROM lookup_cache WHERE query LIKE '%secret%'").fetchone()
+
+
+def test_google_books_failure_does_not_stop_lookups(tmp_path):
+    con = db.Database(tmp_path / "test.sqlite")
+    db.initialise(con, "Tester")
+    config = load_settings(ROOT)
+    google = GoogleBooks(con, config["lookup"] | {"min_interval_s": 0}, config["google_books"] | {"api_key": "k"})
+    google.client = httpx.Client(base_url="http://g/", transport=httpx.MockTransport(lambda r: httpx.Response(429)))
+    assert google.search("Users", "") == [] and google.paused_until > time.monotonic()
+
+
+def test_pieces_cut_off_by_the_edge_are_left_out_until_corrected(client, monkeypatch):
+    whole, piece = [box(x, 200, x + 50, 800) for x in (100, 200, 300)], box(100, 0, 150, 90)
+    tall = box(0, 150, 50, 800)  # touches the side, but is a whole book
+    monkeypatch.setattr(FakeOutliner, "quads", [*whole, piece, tall])
+    photo = finished(client, client.post("/api/photos", files={"file": png("purple")}).json()["id"])
+    assert len(photo["books"]) == photo["book_count"] == 4 and len(photo["partial"]) == 1
+    cut = photo["partial"][0]
+    assert cut["read"] is None
+    client.post(f"/api/sightings/{cut['id']}/verdict", json={"kind": "is_book", "is_book": "yes"})
+    assert len(client.get(f"/api/photos/{photo['id']}").json()["books"]) == 5
+
+
+def test_repeated_characters_are_not_a_title(client, photo):
+    book = photo["books"][0]["id"]
+    add_evidence(client.con, book, "text", READ | {"title": "1" * 200}, "model:test")
+    assert client.get(f"/api/sightings/{book}").json()["read"]["title"] == ""

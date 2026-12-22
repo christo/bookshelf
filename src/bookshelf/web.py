@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import belief, db, photos
-from .openlibrary import save_edition, save_work, valid_isbn
+from .openlibrary import AS_READ, save_edition, save_work, valid_isbn
 from .outline import reading_order
 from .pipeline import (
     STAGES,
@@ -29,8 +29,10 @@ from .pipeline import (
     Pipeline,
     add_evidence,
     add_sighting,
+    last_read,
     outline_of,
     sightings_of,
+    split_sightings,
     usable,
 )
 
@@ -187,14 +189,15 @@ def create_app(settings: dict, root: Path) -> FastAPI:
                 c["title"] = row["title"]
                 c["detail"] = " · ".join(str(row[k]) for k in (
                     ("authors", "first_year") if table == "work" else ("publisher", "year", "format", "isbn")) if row[k])
+                if table == "work" and (row["external_id"] or "").startswith(AS_READ):
+                    c["detail"] = " · ".join(filter(None, [c["detail"], "as read, not in the catalogue"]))
         return candidates
 
     def describe_sighting(sighting_id: int) -> dict:
-        text = con.execute("SELECT value FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND "
-                           "type = 'text' ORDER BY id DESC LIMIT 1", (sighting_id,)).fetchone()
+        read = last_read(con, sighting_id)
         return {"id": sighting_id, "quad": outline_of(con, sighting_id),
                 "job": describe_job(book_jobs, sighting_id),
-                "read": json.loads(text["value"]) if text else None,
+                "read": read[1] if read else None,
                 "is_book": next((c["p"] for c in belief.current(con, sighting_id, "is_book")
                                  if c["candidate"] == belief.YES), None),
                 "works": named(belief.current(con, sighting_id, "work"), "work"),
@@ -202,7 +205,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
 
     @app.get("/api/config")
     def config():
-        return {"default_model": settings["default_model"], "lookup": settings["lookup"]["enabled"],
+        return {"default_model": settings["default_model"], "lookup": settings["lookup"]["enabled"], "google": pipeline.library.google.enabled,
                 "models": [{"name": m, "available": pipeline.runner.available(m)} for m in settings["models"]]}
 
     @app.get("/api/photos")
@@ -236,8 +239,10 @@ def create_app(settings: dict, root: Path) -> FastAPI:
 
     @app.get("/api/photos/{photo_id}")
     def get_photo(photo_id: int):
-        return describe_photo(need("photo", photo_id)) | {
-            "books": reading_order([describe_sighting(s) for s in sightings_of(con, photo_id)]),
+        photo = describe_photo(need("photo", photo_id))
+        books, cut = (reading_order([describe_sighting(s) for s in part]) for part in split_sightings(con, photo_id))
+        return photo | {
+            "books": books, "partial": cut,
             "time_history": rows("SELECT * FROM photo_time WHERE photo_id = ? ORDER BY id", photo_id),
             "location_history": rows("SELECT l.*, p.name AS place_name FROM photo_location l LEFT JOIN place p "
                                      "ON p.id = l.place_id WHERE photo_id = ? ORDER BY l.id", photo_id)}
@@ -380,7 +385,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         except (httpx.HTTPError, RuntimeError):
             return {"isbn": isbn, "found": False, "message": "ISBN saved, but the lookup failed. Try again later."}
         if not found:
-            return {"isbn": isbn, "found": False, "message": "ISBN saved, but Open Library does not have it."}
+            return {"isbn": isbn, "found": False, "message": "ISBN saved, but no catalogue has it."}
         work_id = save_work(con, found[0])
         edition_id = save_edition(con, work_id, found[1], isbn)
         for kind, value in (("work", {"work_id": work_id}), ("edition", {"edition_id": edition_id})):

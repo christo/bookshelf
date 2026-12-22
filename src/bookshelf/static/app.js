@@ -137,7 +137,7 @@ async function photosView() {
   fill(view, el("h1", {}, "Photos"),
     el("div", { className: "row" }, filePicker("Add photos", add, { multiple: true }, "button primary"),
       filePicker("Take photo", add, { capture: "environment" })),
-    config.lookup ? el("p", { className: "soft" }, "Photos stay on the laptop. Text read from spines is sent to Open Library to look up titles.") : null,
+    config.lookup ? el("p", { className: "soft" }, `Photos stay on the laptop. Text read from spines is sent to Open Library${config.google ? " and Google Books" : ""} to look up titles.`) : null,
     status, grid);
   await refresh();
 }
@@ -234,20 +234,25 @@ async function photoView(id, bookId) {
   const editor = el("details", { className: "editor" }, el("summary", { className: "button" }, "Edit time and place"),
     el("h2", {}, "Time taken"), timeForm(photo), el("h2", {}, "Place"), await placeForm(photo),
     el("p", { className: "soft" }, `Earlier values are kept: ${plural(photo.time_history.length - 1, "time")}, ${plural(photo.location_history.length - 1, "place")}.`));
-  const status = el("div"), count = el("h2"), list = el("ol", { className: "books" });
-  const showBooks = (books, busy) => {
-    count.textContent = `${plural(books.length, "book")} in this photo`;
-    list.replaceChildren(...books.map(b => { const n = bookName(b, busy);
+  const status = el("div"), count = el("h2"), list = el("ol", { className: "books" }), cut = el("details");
+  const entries = (books, busy) => books.map(b => { const n = bookName(b, busy);
       return el("li", {}, el("button", { "aria-current": String(b.id === +bookId), onclick: () => { location.hash = `#/photo/${id}/${b.id}`; } },
         el("span", {}, b.is_book < 0.5 && b.is_book != null ? `Probably not a book: ${n.title}` : n.title, el("div", { className: "soft" }, n.detail)),
-        el("span", { className: "pct" }, pct(n.p)))); }));
+        el("span", { className: "pct" }, pct(n.p)))); });
+  const showBooks = (books, partial, busy) => {
+    count.textContent = `${plural(books.length, "book")} in this photo`;
+    list.replaceChildren(...entries(books, busy));
+    cut.hidden = !partial.length;
+    cut.replaceChildren(el("summary", {}, `${plural(partial.length, "piece")} cut off by the photo's edge`),
+      el("p", { className: "soft" }, "Usually books on another shelf, so they are left out. Correct one to include it."),
+      el("ol", { className: "books" }, entries(partial, busy)));
     if (!frame.classList.contains("drawing")) drawOutlines(books, busy);
   };
   // While a job runs, update only the progress and results, so nothing being typed, drawn or chosen is lost.
   const follow = async () => {
     const latest = await api(`photos/${id}`), running = latest.job?.active;
     if (!status.isConnected) return;
-    if (running) { status.replaceChildren(jobPanel(latest.job)); showBooks(latest.books, true); poll(follow); }
+    if (running) { status.replaceChildren(jobPanel(latest.job)); showBooks(latest.books, latest.partial, true); poll(follow); }
     else if (isEditing()) status.replaceChildren(el("section", { className: "working" }, el("p", {}, "Finished. "), el("button", { className: "primary", onclick: render }, "Show results")));
     else { await render(); say(latest.job?.error ? "Processing stopped" : `Finished: ${plural(latest.books.length, "book")} found. Tap any book to check or correct it.`); }
   };
@@ -261,7 +266,7 @@ async function photoView(id, bookId) {
       el("div", { className: "stick" }, frame,
         el("div", { className: "row" }, el("button", { onclick: addMissed }, "Add a missed book"), model,
           el("button", { disabled: busy, onclick: run(["find", "read", "identify"]), title: "Outlines and reads every book again. Your corrections are kept." }, "Outline and read again"))),
-      el("div", {}, side, count, list)));
+      el("div", {}, side, count, list, cut)));
   if (book) {
     const at = photo.books.findIndex(b => b.id === book.id), go = step => { const next = photo.books[at + step]; return el("button", { disabled: !next, onclick: () => { location.hash = `#/photo/${id}/${next.id}`; } }, step < 0 ? "Previous book" : "Next book"); };
     const adjust = () => edit(photo.books[at]?.quad ?? book.quad, async quad => {
@@ -270,7 +275,7 @@ async function photoView(id, bookId) {
     });
     side.replaceChildren(el("div", { className: "row" }, go(-1), go(1)), bookPanel(book, { busy: busy || book.job?.active, adjust, again: attempt(async () => { await readAgain(book.id); await render(); }) }));
   }
-  showBooks(photo.books, busy);
+  showBooks(photo.books, photo.partial, busy);
   if (!busy && book?.job?.active) {
     const followBook = async () => {
       const latest = await api(`sightings/${book.id}`);
