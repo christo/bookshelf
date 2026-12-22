@@ -1,11 +1,13 @@
 import hashlib
 import io
+import itertools
 import json
 import sqlite3
 import threading
 import time
 from pathlib import Path
 
+import cv2
 import httpx
 import numpy as np
 import pytest
@@ -14,12 +16,29 @@ from fastapi.testclient import TestClient
 from PIL import ExifTags, Image, ImageDraw
 
 from bookshelf import belief, db
-from bookshelf.openlibrary import GoogleBooks, OpenLibrary, merged, save_work, similarity, valid_isbn
-from bookshelf.outline import distinct, in_order, overlap, reading_order, straighten, tiles
+from bookshelf.openlibrary import (
+    GoogleBooks,
+    OpenLibrary,
+    merged,
+    save_work,
+    similarity,
+    valid_isbn,
+)
+from bookshelf.outline import (
+    distinct,
+    fit_corners,
+    in_order,
+    overlap,
+    reading_order,
+    straighten,
+    tiles,
+    whole_books,
+)
 from bookshelf.pipeline import Job, add_evidence
 from bookshelf.settings import load_settings as load_any_settings
 from bookshelf.setup import fetch, setup
 from bookshelf.web import create_app
+from bookshelf.work import BACKGROUND, URGENT, Worker
 
 ROOT = Path(__file__).parents[1]
 MODEL, SECOND = "qwen3.5-4b", "qwen3.5-9b"
@@ -234,14 +253,17 @@ def test_lookups_are_kept_and_reused(tmp_path):
 
 def test_job_estimates_time_left():
     job, pace = Job(["find", "read", "identify"], 0), {"read": 3.0, "identify": 1.0}.get
-    assert job.seconds_left(pace) is None
+    assert job.seconds_left(pace) is None and job.stage == "waiting"
+    job.update("find", 1, 1)
     job.update("read", 0, 10)
-    assert job.seconds_left(pace) == 40 and job.seconds_left(lambda _: None) is None
-    job.stage_started -= 10
-    job.update("read", 5, 10)
-    assert job.seconds_left(pace) == 20
     job.update("identify", 0, 10)
+    assert job.stage == "read"
+    assert job.seconds_left(pace) == 30 and job.seconds_left(lambda _: None) is None
+    job.started["read"] -= 10
+    job.update("read", 5, 10)
     assert job.seconds_left(pace) == 10
+    job.update("read", 10, 10)
+    assert job.seconds_left(pace) == 10 and job.stage == "identify"
 
 
 def test_queue_position_and_failed_jobs(client):
@@ -293,7 +315,7 @@ def test_unfinished_photos_resume_after_restart(tmp_path):
             photo = finished(client, photo_id)
             assert [b["works"][0]["title"] for b in photo["books"]] == ["Dune", "Dune"]
         runs = app.state.pipeline.con.execute("SELECT stage, COUNT(*) AS n FROM model_run GROUP BY stage").fetchall()
-        assert {r["stage"]: r["n"] for r in runs} == {"find": 2, "read": 4, "identify": 4}
+        assert {r["stage"]: r["n"] for r in runs} == {"find": 2, "match": 2, "read": 4, "identify": 4}
     app, client = open_app()
     with client:
         assert client.get(f"/api/photos/{first}").json()["job"] is None
@@ -350,8 +372,8 @@ def test_corner_order_and_reading_order():
 
 def test_repeats_and_lumped_books_are_dropped():
     single = [box(x, 0, x + 50, 300) for x in (0, 50, 100)]
-    books = [{"quad": q, "score": 0.8} for q in [*single, box(2, 0, 51, 299), box(0, 0, 150, 300)]]
-    assert sorted(b["quad"][0][0] for b in distinct(books)) == [0, 50, 100]
+    books = [{"quad": q, "score": 0.8, "traced": True} for q in [*single, box(2, 0, 51, 299), box(0, 0, 150, 300)]]
+    assert sorted(b["quad"][0][0] for b in distinct(whole_books(books), 0.3)) == [0, 50, 100]
     assert overlap(single[0], single[1]) == 0 and overlap(single[0], single[0]) == pytest.approx(1)
     assert tiles(100, 50, [1.0]) == [(0, 0, 100, 50)] and max(t[2] for t in tiles(100, 50, [0.4])) == 100
 
@@ -481,3 +503,114 @@ def test_repeated_characters_are_not_a_title(client, photo):
     book = photo["books"][0]["id"]
     add_evidence(client.con, book, "text", READ | {"title": "1" * 200}, "model:test")
     assert client.get(f"/api/sightings/{book}").json()["read"]["title"] == ""
+
+
+def shelf(left: int) -> bytes:
+    """A window onto one long shelf of ten patterned books, each 100 wide, so photos with different windows overlap."""
+    rng = np.random.default_rng(1)
+    wall = np.asarray(Image.fromarray(rng.integers(0, 255, (75, 250, 3), np.uint8)).resize((1000, 300), Image.Resampling.BICUBIC))
+    buffer = io.BytesIO()
+    Image.fromarray(wall[:, left:left + 600]).save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def upload_shelf(client, monkeypatch, left):
+    first = -left % 100
+    monkeypatch.setattr(FakeOutliner, "quads", [box(x / 0.6, 50, (x + 100) / 0.6, 950) for x in range(first, 501, 100)])
+    return finished(client, client.post("/api/photos", files={"file": shelf(left)}).json()["id"])
+
+
+def test_overlapping_photos_count_each_book_once_until_told_otherwise(client, monkeypatch):
+    titles = itertools.count(1)
+    monkeypatch.setattr(client.app.state.pipeline.runner, "ask", lambda *_: {"choices": [{"message": {"content": json.dumps(
+        READ | {"title": f"Volume {chr(96 + next(titles)) * 3}", "author": ""})}}]})
+    client.app.state.pipeline.library._get = lambda path, **params: {"docs": []}
+    first, second = upload_shelf(client, monkeypatch, 0), upload_shelf(client, monkeypatch, 300)
+    assert second["overlaps"] == [{"photo_id": first["id"], "books": 3}]
+    assert [b["also_in"] for b in second["books"]] == [[first["id"]]] * 3 + [[]] * 3
+    assert len(client.get("/api/books").json()) == 9
+    other = finished(client, client.post("/api/photos", files={"file": png()}).json()["id"])
+    assert other["overlaps"] == []
+
+    mine = second["books"][0]
+    twin = client.con.execute("SELECT id FROM sighting WHERE photo_id = ? ORDER BY id LIMIT 1 OFFSET 3", (first["id"],)).fetchone()["id"]
+    verdict(client, {"id": twin}, title="Dune")
+    better = client.get(f"/api/sightings/{mine['id']}").json()["better"]
+    assert better["sighting_id"] == twin and better["work"]["title"] == "Dune"
+
+    assert client.post(f"/api/photos/{first['id']}/different-shelf", json={"photo_id": second["id"]}).status_code == 200
+    assert client.get(f"/api/photos/{second['id']}").json()["overlaps"] == []
+
+
+def test_copies_are_counted_at_home_but_not_in_a_shop(client, photo):
+    for book in photo["books"]:
+        verdict(client, book, work_key=DUNE["key"], title="Dune")
+    for kind, copies in (("bookshop", 1), ("home", 2)):
+        client.post(f"/api/photos/{photo['id']}/location", json={"place_name": kind, "place_type": kind})
+        listed, = client.get("/api/books").json()
+        assert listed["copies"] == copies and listed["book"]["works"][0]["title"] == "Dune"
+
+
+def test_queue_summary_counts_each_stage_and_empties(client):
+    assert client.get("/api/queue").json()["active"] == 0
+    release = threading.Event()
+    client.app.state.pipeline.library._get = lambda path, **params: release.wait(5) and {"docs": [DUNE]}
+    first, second = (client.post("/api/photos", files={"file": png(c)}).json()["id"] for c in ("blue", "black"))
+    for _ in range(200):
+        lanes = {lane["stage"]: (lane["done"], lane["total"]) for lane in client.get("/api/queue").json()["lanes"]}
+        if lanes["read"] == (4, 4):
+            break
+        time.sleep(0.02)
+    assert lanes == {"find": (2, 2), "read": (4, 4), "identify": (0, 4)}  # reading does not wait for lookups
+    release.set()
+    finished(client, first)
+    finished(client, second)
+    assert client.get("/api/queue").json() == {"active": 0, "photos": [], "seconds_left": 0, "lanes": [
+        {"stage": s, "done": 0, "total": 0, "uncounted": 0} for s in ("find", "read", "identify")]}
+
+
+def test_only_books_whose_outline_moved_are_read_again(client, photo, monkeypatch):
+    pipeline = client.app.state.pipeline
+    monkeypatch.setattr(FakeOutliner, "quads", [box(2, 0, 101, 1000), box(130, 0, 260, 1000)])
+    pipeline.find(photo["id"])
+    assert pipeline.unread(photo["id"]) == [photo["books"][1]["id"]]
+
+
+def test_books_side_by_side_are_kept_and_a_fragment_is_not():
+    whole, piece, beside = box(0, 0, 50, 300), box(1, 0, 49, 140), box(50, 0, 100, 300)
+    books = [{"quad": q, "score": s, "traced": True} for q, s in ((piece, 0.9), (whole, 0.6), (beside, 0.1))]
+    assert [b["quad"] for b in distinct(whole_books(books), 0.3)] == [whole, beside]
+    faint = {"quad": box(400, 0, 700, 90), "score": 0.1, "traced": True}
+    assert faint not in distinct([*books, faint], 0.3)
+
+
+def test_a_spine_seen_at_an_angle_keeps_its_shape():
+    mask = np.zeros((200, 200), np.uint8)
+    corners = [[40, 20], [90, 30], [80, 180], [50, 180]]
+    cv2.fillConvexPoly(mask, np.int32(corners), 1)
+    quad, fill = fit_corners(mask)
+    assert overlap(in_order(quad), corners) > 0.9 and fill > 0.9
+
+
+def test_new_photos_go_ahead_of_background_work():
+    worker, order, begun, release = Worker(), [], threading.Event(), threading.Event()
+    finished_all = threading.Event()
+
+    def background():
+        begun.set()
+        release.wait(5)
+        worker.let_urgent_in()
+        order.append("background")
+    worker.submit(background, 1, BACKGROUND)
+    begun.wait(5)
+    worker.submit(lambda: order.append("later") or finished_all.set(), 2, BACKGROUND)
+    worker.submit(lambda: order.append("urgent"), 3, URGENT)
+    release.set()
+    assert finished_all.wait(5) and order == ["urgent", "background", "later"]
+
+
+def test_photos_from_an_older_outliner_are_outlined_again(client, photo, monkeypatch):
+    pipeline = client.app.state.pipeline
+    assert pipeline.remaining_stages(photo["id"]) == []
+    monkeypatch.setattr(FakeOutliner, "version", lambda self: "newer")
+    assert pipeline.remaining_stages(photo["id"]) == ["find", "read", "identify"]

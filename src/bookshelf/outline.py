@@ -14,14 +14,21 @@ from .setup import folder
 
 FINDER, TRACER = "rf-detr", "sam2.1"
 NAME = f"{FINDER}+{TRACER}"
+METHOD = "trace-then-choose-1"  # change when better outlines are worth redoing old photos for
 BOOK_CLASS = 84
 BATCH = 4
 MASK_WIDTH = 384
 MIN_FILL, MIN_TRACED_FILL = 0.6, 0.82  # how much of its fitted rectangle a mask must cover
 MIN_WIDTH = 2
-BORDER = 0.012  # outlines this close to an inner tile edge are cut off; a neighbouring tile has them whole
-SAME_BOOK, MIN_TRACE_AGREEMENT = 0.45, 0.55
-MOSTLY_COVERED = 0.6
+BORDER = 0.03  # outlines this close to an inner tile edge are cut off; a neighbouring tile has them whole
+SAME_BOOK, MIN_TRACE_AGREEMENT = 0.6, 0.55
+MOSTLY_COVERED = 0.4
+MOSTLY_INSIDE, SMALLER = 0.8, 0.75
+MIN_CORNER = 60
+NUB = 0.08  # bumps thinner than this share of a traced shape's size are smoothed away
+ROOM = 0.06  # clear space to leave around a book when tracing it, as a share of the view
+SIMILAR_LENGTH, SIMILAR_LEAN = 0.6, 0.98
+MIN_REACH, MIN_LUMP_FILL, SAME_WIDTH, MIN_PART_SCORE = 0.7, 0.5, 0.6, 0.4
 PROMPT_POINTS = (0.2, 0.5, 0.8)
 
 
@@ -62,6 +69,30 @@ def straighten(image: np.ndarray, quad, margin: float) -> np.ndarray:
                                flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
 
 
+def fit_corners(mask: np.ndarray) -> tuple[np.ndarray, float] | None:
+    """Four corners around a traced book, which need not be square: a spine seen at an angle narrows with distance."""
+    size = max(3, round(math.sqrt(mask.sum()) * NUB))
+    smooth = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, np.ones((size, size), np.uint8))
+    contours, _ = cv2.findContours(smooth, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    shape = max(contours, key=cv2.contourArea)
+    if len(cv2.convexHull(shape)) < 4:
+        return None
+    corners = cv2.approxPolyN(shape, 4, ensure_convex=True).reshape(-1, 2).astype(float)
+    if len(corners) != 4 or area(corners) < MIN_WIDTH**2 or sharpest(corners) < MIN_CORNER:
+        return fit(smooth)
+    return corners, cv2.contourArea(shape) / area(corners)
+
+
+def sharpest(quad) -> float:
+    """The smallest corner angle, in degrees."""
+    points = np.array(quad, dtype=float)
+    before, after = np.roll(points, 1, 0) - points, np.roll(points, -1, 0) - points
+    cosines = (before * after).sum(1) / np.maximum(np.linalg.norm(before, axis=1) * np.linalg.norm(after, axis=1), 1e-9)
+    return float(np.degrees(np.arccos(np.clip(cosines, -1, 1))).min())
+
+
 def fit(mask: np.ndarray) -> tuple[np.ndarray, float] | None:
     """The tightest tilted rectangle around a mask's main shape, and how much of it the shape fills."""
     contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -98,22 +129,93 @@ def cut_off(quad, tile, width: int, height: int) -> bool:
                 or (x2 > right - edge and right < width) or (y2 > bottom - edge and bottom < height))
 
 
-def distinct(books: list[dict]) -> list[dict]:
-    """One outline per book: drop repeats, and outlines that lump several books together."""
-    kept: list[dict] = []
-    for book in sorted(books, key=lambda b: -b["score"]):
-        if all(overlap(book["quad"], k["quad"]) < SAME_BOOK for k in kept):
-            kept.append(book)
+def sides(quad) -> tuple[np.ndarray, np.ndarray]:
+    """The long and short edges, as vectors."""
+    first, second = np.array(quad[1]) - quad[0], np.array(quad[2]) - quad[1]
+    return (first, second) if np.linalg.norm(first) >= np.linalg.norm(second) else (second, first)
 
-    def lump(book):
-        size = area(book["quad"])
-        parts = [area(k["quad"]) for k in kept if k is not book and area(k["quad"]) < 0.65 * size
-                 and shared_area(book["quad"], k["quad"]) > 0.8 * area(k["quad"])]
-        return len(parts) > 1 and sum(parts) > 0.5 * size
+
+def inside(part, whole) -> bool:
+    return area(part) < SMALLER * area(whole) and shared_area(part, whole) > MOSTLY_INSIDE * area(part)
+
+
+def pooled(books: list[dict]) -> list[dict]:
+    """Merge repeats. A book seen in several tiles is likelier to be real than its best single score says."""
+    groups: list[list[dict]] = []
+    for book in sorted(books, key=lambda b: -b["score"]):
+        group = next((g for g in groups if overlap(book["quad"], g[0]["quad"]) >= SAME_BOOK), None)
+        if group is None:
+            groups.append([book])
+        elif all(book["tile"] != other["tile"] for other in group):
+            group.append(book)
+    return [g[0] | {"score": 1 - math.prod(1 - b["score"] for b in g), "tile": clearest([b["tile"] for b in g], g[0]["quad"])}
+            for g in groups]
+
+
+def clearest(tiles: list[tuple], quad) -> tuple:
+    """The closest view with some room around the book, so its edges can be traced."""
+    def room(tile):
+        (x1, y1), (x2, y2) = np.min(quad, axis=0), np.max(quad, axis=0)
+        return min(x1 - tile[0], y1 - tile[1], tile[2] - x2, tile[3] - y2) / (tile[2] - tile[0])
+    roomy = [t for t in tiles if room(t) > ROOM]
+    return min(roomy, key=lambda t: t[2] - t[0]) if roomy else max(tiles, key=room)
+
+
+def runs_alongside(part, whole) -> bool:
+    """Whether part reaches from one end of whole to the other, as one spine does within a row of them."""
+    long_side = sides(part)[0]
+    length = np.linalg.norm(long_side)
+    along = np.array(whole) @ (long_side / length)
+    return bool(length > MIN_REACH * (along.max() - along.min()))
+
+
+def lump(book: dict, books: list[dict]) -> bool:
+    """Whether an outline takes in several books standing side by side."""
+    parts: list[dict] = []
+    for other in books:
+        if (other["score"] > MIN_PART_SCORE * book["score"] and inside(other["quad"], book["quad"])
+                and runs_alongside(other["quad"], book["quad"])
+                and all(shared_area(other["quad"], p["quad"]) < MOSTLY_COVERED / 2 * area(other["quad"]) for p in parts)):
+            parts.append(other)
+    return len(parts) > 1 and sum(area(p["quad"]) for p in parts) > MIN_LUMP_FILL * area(book["quad"])
+
+
+def fragment(book: dict, books: list[dict]) -> bool:
+    """Whether an outline is only a length of a book that is also outlined whole."""
+    width = np.linalg.norm(sides(book["quad"])[1])
+    return any(other["score"] > MIN_PART_SCORE * book["score"] and inside(book["quad"], other["quad"])
+               and not runs_alongside(book["quad"], other["quad"])
+               and width > SAME_WIDTH * np.linalg.norm(sides(other["quad"])[1]) for other in books)
+
+
+def whole_books(books: list[dict]) -> list[dict]:
+    """Drop outlines of several books at once, then outlines of part of a book."""
+    books = [b for b in books if not lump(b, books)]
+    return [b for b in books if not fragment(b, books)]
+
+
+def like_neighbour(book: dict, others: list[dict]) -> bool:
+    """Whether a book stands beside one of much the same length and lean."""
+    long_side, short_side = sides(book["quad"])
+    length, centre = np.linalg.norm(long_side), np.mean(book["quad"], axis=0)
+
+    def alike(other):
+        its_long, its_short = sides(other["quad"])
+        its_length = np.linalg.norm(its_long)
+        reach = np.linalg.norm(short_side) + np.linalg.norm(its_short)
+        return (SIMILAR_LENGTH < length / its_length < 1 / SIMILAR_LENGTH
+                and abs(long_side @ its_long) > SIMILAR_LEAN * length * its_length
+                and np.linalg.norm(centre - np.mean(other["quad"], axis=0)) < reach + (1 - SIMILAR_LENGTH) * length)
+    return any(alike(other) for other in others)
+
+
+def distinct(books: list[dict], min_support: float) -> list[dict]:
+    """One outline per book, best first. Faint ones count only where they fit in beside clear ones."""
     final: list[dict] = []
-    for book in sorted((b for b in kept if not lump(b)), key=lambda b: -area(b["quad"]) * b["score"]):
-        if all(shared_area(book["quad"], f["quad"]) < MOSTLY_COVERED * min(area(book["quad"]), area(f["quad"]))
-               for f in final):
+    for book in sorted(books, key=lambda b: (b["score"] >= min_support, b["traced"], b["score"]), reverse=True):
+        if (all(shared_area(book["quad"], f["quad"]) < MOSTLY_COVERED * min(area(book["quad"]), area(f["quad"]))
+                for f in final)
+                and (book["score"] >= min_support or book["traced"] and like_neighbour(book, final))):
             final.append(book)
     return final
 
@@ -140,7 +242,8 @@ class Outliner:
         self.ready = False
 
     def version(self) -> str:
-        return "+".join(self.models[name]["files"]["model.safetensors"] for name in (FINDER, TRACER))
+        """Photos outlined by any other version are outlined again."""
+        return "+".join([METHOD, *(self.models[name]["files"]["model.safetensors"] for name in (FINDER, TRACER))])
 
     def load(self) -> None:
         if self.ready:
@@ -171,10 +274,10 @@ class Outliner:
         """Books in reading order: {'quad': four corners in pixels, 'score', 'traced'}."""
         self.load()
         with self.torch.no_grad():
-            books = distinct(self._find(image))
+            books = whole_books(pooled(self._find(image)))
             self._trace(image, books)
         return [{"quad": in_order(b["quad"]), "score": round(b["score"], 3), "traced": b["traced"]}
-                for b in reading_order(distinct(books))]
+                for b in reading_order(distinct(whole_books(books), self.config["min_support"]))]
 
     def _find(self, image) -> list[dict]:
         parts, books = tiles(*image.size, self.config["zooms"]), []
@@ -211,10 +314,12 @@ class Outliner:
                 best = 0.0
                 rough = book["quad"]
                 for mask in masks:
-                    fitted = fit(mask > 0)
+                    fitted = fit_corners(mask > 0)
                     if not fitted or fitted[1] < MIN_TRACED_FILL:
                         continue
                     quad = fitted[0] * [part.width / mask.shape[1], part.height / mask.shape[0]] + tile[:2]
+                    if cut_off(quad, tile, *image.size):
+                        continue
                     agreement = overlap(quad, rough)
                     if agreement > MIN_TRACE_AGREEMENT and agreement * fitted[1] > best:
                         best = agreement * fitted[1]

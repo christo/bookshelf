@@ -1,10 +1,14 @@
-"""Find books in a photo, read each one, then identify it. Each stage can be rerun alone."""
+"""Find books in a photo, match it to photos of the same shelf, read each book, then identify it.
 
+Each stage can be rerun alone. Lookups have their own queue, so a slow catalogue does not hold up reading.
+"""
+
+import itertools
 import json
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -12,13 +16,17 @@ import httpx
 import numpy as np
 from PIL import Image
 
-from . import belief, db, photos
+from . import belief, db, overlaps, photos
 from .llama import Runner
 from .openlibrary import GOOD_MATCH, OpenLibrary, save_as_read, save_work, searchable
 from .outline import NAME, Outliner, area, in_order, overlap, straighten
 
-STAGES = ("find", "read", "identify")
+STAGES = ("find", "match", "read", "identify")
+SAME_SHELF = "same_shelf"
+MAX_COMPARED = 200  # photos to compare a new one with, latest first
 SAME_OUTLINE_OVERLAP = 0.35
+BOOKS_BETWEEN_PAUSES = 8
+BARELY_MOVED = 0.85  # an outline this close to the one last read needs no new reading
 CROP_MARGIN = 0.02
 UNMATCHED_SCORE = 0.6
 MIN_CANDIDATE_SCORE = 0.6
@@ -53,10 +61,11 @@ def usable(quad: list[list[float]]) -> list[list[float]] | None:
     return in_order(points) if convex and area(points) >= MIN_OUTLINE_AREA else None
 
 
-def outline_of(con: db.Database, sighting_id: int) -> list[list[float]]:
-    """Four corners. A person's latest outline wins; otherwise the latest model outline."""
+def outline_of(con: db.Database, sighting_id: int, before: str = "9999") -> list[list[float]]:
+    """Four corners. A person's latest outline wins; otherwise the latest model outline. Can look back in time."""
     row = con.execute("SELECT value FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND "
-                      "type = 'outline' ORDER BY model_run_id IS NULL DESC, id DESC LIMIT 1", (sighting_id,)).fetchone()
+                      "type = 'outline' ORDER BY created_at <= ? DESC, model_run_id IS NULL DESC, id DESC LIMIT 1",
+                      (sighting_id, before)).fetchone()
     value = json.loads(row["value"])
     if "quad" in value:
         return value["quad"]
@@ -77,16 +86,20 @@ def last_read(con: db.Database, sighting_id: int, source: str | None = None) -> 
     return row["id"], {k: "" if isinstance(v, str) and STUTTER.search(v) else v for k, v in json.loads(row["value"]).items()}
 
 
+def at_edge(outlines: dict[int, list]) -> set[int]:
+    return {s for s, quad in outlines.items() if np.min(quad) <= EDGE or np.max(quad) >= photos.OUTLINE_SCALE - EDGE}
+
+
 def partial(outlines: dict[int, list], width: int, height: int) -> set[int]:
     """Short pieces cut off by the photo's edge, usually from the shelves above and below."""
     def length(quad):
         points = np.array(quad) * [width, height] / photos.OUTLINE_SCALE
         return max(np.linalg.norm(points[0] - points[1]), np.linalg.norm(points[1] - points[2]))
-    at_edge = {s for s, quad in outlines.items() if np.min(quad) <= EDGE or np.max(quad) >= photos.OUTLINE_SCALE - EDGE}
-    whole = [length(quad) for s, quad in outlines.items() if s not in at_edge]
+    cut = at_edge(outlines)
+    whole = [length(quad) for s, quad in outlines.items() if s not in cut]
     if not whole:
         return set()
-    return {s for s in at_edge if length(outlines[s]) < MAX_PARTIAL_LENGTH * np.median(whole)}
+    return {s for s in cut if length(outlines[s]) < MAX_PARTIAL_LENGTH * np.median(whole)}
 
 
 def split_sightings(con: db.Database, photo_id: int) -> tuple[list[int], list[int]]:
@@ -127,37 +140,63 @@ class Stopping(Exception):
 
 
 class Job:
-    """Progress of one queued run, and how long the rest should take."""
+    """Progress of one queued run, and how long the rest should take. Reading and lookups advance side by side."""
 
     MIN_DONE_FOR_RATE = 3
     RECENT_RUNS = 100
+    WAITING, LOADING = "waiting", "load"
 
-    def __init__(self, stages: list[str], number: int):
+    def __init__(self, stages: list[str], number: int, priority: int = 0):
         self.stages = stages
+        self.priority = priority
         self.number = number
         self.active = True
+        self.loading = False
         self.error = None
-        self.update("waiting")
+        self.counts: dict[str, tuple[int, int]] = {}
+        self.started: dict[str, float] = {}
 
     def update(self, stage: str, done: int = 0, total: int = 0) -> None:
-        if done == 0:
-            self.stage_started = time.monotonic()
-        self.stage, self.done, self.total = stage, done, total
+        self.loading = stage == self.LOADING
+        if not self.loading:
+            self.started.setdefault(stage, time.monotonic())
+            self.counts[stage] = (done, total)
+
+    @property
+    def stage(self) -> str:
+        """The first stage with work left, which is what holds up the rest."""
+        if self.loading:
+            return self.LOADING
+        if not self.counts:
+            return self.WAITING
+        return next((s for s in self.stages if s not in self.counts or self.counts[s][0] < self.counts[s][1]), self.stages[-1])
+
+    @property
+    def done(self) -> int:
+        return self.counts.get(self.stage, (0, 0))[0]
+
+    @property
+    def total(self) -> int:
+        return self.counts.get(self.stage, (0, 0))[1]
 
     def finish(self, error: str | None = None) -> None:
         self.active, self.error = False, error
 
     def seconds_left(self, pace) -> int | None:
         """pace(stage) gives past seconds per book. None until the number of books is known."""
-        if self.stage not in ("read", "identify"):
+        books = [s for s in ("read", "identify") if s in self.stages]
+        if not books or any(s not in self.counts for s in books):
             return None
-        rate = pace(self.stage)
-        if self.done >= self.MIN_DONE_FOR_RATE:
-            rate = (time.monotonic() - self.stage_started) / self.done
-        rates = [(rate, self.total - self.done)]
-        if self.stage == "read" and "identify" in self.stages:
-            rates.append((pace("identify"), self.total))
-        return None if any(r is None for r, _ in rates) else round(sum(r * n for r, n in rates))
+        left = []
+        for stage in books:
+            done, total = self.counts[stage]
+            rate = pace(stage)
+            if done >= self.MIN_DONE_FOR_RATE:
+                rate = (time.monotonic() - self.started[stage]) / done
+            if rate is None:
+                return None
+            left.append(rate * (total - done))
+        return round(max(left))
 
 
 class Pipeline:
@@ -170,9 +209,11 @@ class Pipeline:
         self.outliner = Outliner(settings, root)
         self.library = OpenLibrary(con, settings["lookup"], settings["google_books"])
         self.stopping = threading.Event()
+        self.lookups = ThreadPoolExecutor(settings["lookup"]["parallel"])
 
     def stop(self) -> None:
         self.stopping.set()
+        self.lookups.shutdown(wait=False, cancel_futures=True)
         self.runner.stop()
 
     def _check_running(self) -> None:
@@ -180,57 +221,87 @@ class Pipeline:
             raise Stopping
 
     def unread(self, photo_id: int) -> list[int]:
-        """Books never read, or whose outline has changed since."""
-        return [s for s in sightings_of(self.con, photo_id) if self._older(
-            "SELECT MAX(created_at) FROM model_run WHERE sighting_id = ? AND stage = 'read' AND error IS NULL",
-            "SELECT created_at FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND type = 'outline' "
-            "ORDER BY model_run_id IS NULL DESC, id DESC LIMIT 1", s)]
+        """Books never read, or whose outline has clearly changed since."""
+        def changed(sighting_id):
+            read = self.con.execute("SELECT MAX(created_at) FROM model_run WHERE sighting_id = ? AND stage = 'read' AND "
+                                    "error IS NULL", (sighting_id,)).fetchone()[0]
+            return read is None or overlap(outline_of(self.con, sighting_id, read),
+                                           outline_of(self.con, sighting_id)) < BARELY_MOVED
+        return [s for s in sightings_of(self.con, photo_id) if changed(s)]
 
     def unidentified(self, photo_id: int) -> list[int]:
         """Books with no belief, or read since the last one."""
-        return [s for s in sightings_of(self.con, photo_id) if self._older(
-            "SELECT MAX(created_at) FROM belief WHERE subject_type = 'sighting' AND subject_id = ?",
-            "SELECT MAX(created_at) FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND type = 'text'", s)]
-
-    def _older(self, done_query: str, changed_query: str, sighting_id: int) -> bool:
-        done, changed = (self.con.execute(q, (sighting_id,)).fetchone()[0] for q in (done_query, changed_query))
-        return done is None or (changed is not None and done < changed)
+        def waiting(sighting_id):
+            known, read = self.con.execute(
+                "SELECT (SELECT MAX(created_at) FROM belief WHERE subject_type = 'sighting' AND subject_id = :s), (SELECT "
+                "MAX(created_at) FROM evidence WHERE subject_type = 'sighting' AND subject_id = :s AND type = 'text')",
+                {"s": sighting_id}).fetchone()
+            return known is None or (read is not None and known < read)
+        return [s for s in sightings_of(self.con, photo_id) if waiting(s)]
 
     def remaining_stages(self, photo_id: int) -> list[str]:
-        """What a first run of this photo still has to do, if the app was closed part-way."""
-        if not self.con.execute("SELECT 1 FROM model_run WHERE photo_id = ? AND stage = 'find'", (photo_id,)).fetchone():
-            return list(STAGES)
+        """What this photo still needs: work the app was closed during, or outlines from an older outliner."""
+        ran = {r["stage"] for r in self.con.execute("SELECT DISTINCT stage FROM model_run WHERE photo_id = ?", (photo_id,))}
+        found = self.con.execute("SELECT model_version FROM model_run WHERE photo_id = ? AND stage = 'find' ORDER BY id DESC "
+                                 "LIMIT 1", (photo_id,)).fetchone()
+        if not found or found["model_version"] != self.outliner.version():
+            return [s for s in STAGES if s != "match" or s not in ran]
+        match = [] if "match" in ran else ["match"]
         if self.unread(photo_id):
-            return ["read", "identify"]
-        return ["identify"] if self.unidentified(photo_id) else []
+            return [*match, "read", "identify"]
+        return [*match, "identify"] if self.unidentified(photo_id) else match
 
     def photo_path(self, photo_id: int) -> Path:
         row = self.con.execute("SELECT file_hash FROM photo WHERE id = ?", (photo_id,)).fetchone()
         return photos.file_path(self.originals, row["file_hash"])
 
-    def run(self, photo_id: int, model: str, stages=STAGES, sightings: list[int] | None = None, resume: bool = False, progress=lambda stage, done=0, total=0: None):
-        """Run the chosen stages in order, for a whole photo or only some of its sightings."""
+    def run(self, photo_id: int, model: str, stages=STAGES, sightings: list[int] | None = None, resume: bool = False,
+            progress=lambda stage, done=0, total=0: None, pause=lambda: None) -> list[Future]:
+        """Run the chosen stages for a whole photo, or only some of its books. Returns lookups that may still be going.
+
+        pause is called between batches of books, so that more urgent work can go first.
+        """
         belief.ensure_weight(self.con, f"model:{model}")
-        if "find" in stages:
-            progress("find")
-            self.find(photo_id)
-        if "read" in stages:
+        for stage, work in (("find", self.find), ("match", self.match)):
+            if stage in stages:
+                progress(stage, 0, 1)
+                work(photo_id)
+                progress(stage, 1, 1)
+        books = sightings or sightings_of(self.con, photo_id)
+        reading = [] if "read" not in stages else self.unread(photo_id) if resume and not sightings else books
+        looking = [] if "identify" not in stages else self.unidentified(photo_id) if resume and not sightings else books
+        ready = [s for s in looking if s not in reading]
+        lookups, done, lock = [], 0, threading.Lock()
+        total = len(ready) + (len(reading) if "identify" in stages else 0)
+
+        def look_up(sighting_id):
+            nonlocal done
+            self.identify(photo_id, sighting_id, model)
+            with lock:
+                done += 1
+                progress("identify", done, total)
+        if reading:
             progress("load")
+            pause()
             self.runner.load(model)
-        targets = sightings or (self.unread if resume else lambda p: sightings_of(self.con, p))(photo_id)
-        if "read" in stages:
-            progress("read", 0, len(targets))
-            image = photos.upright(self.photo_path(photo_id))
-            with ThreadPoolExecutor(self.settings["runner"]["parallel"]) as pool:
-                for done, _ in enumerate(pool.map(lambda s: self.read(image, photo_id, s, model), targets), 1):
-                    progress("read", done, len(targets))
+            progress("read", 0, len(reading))
         if "identify" in stages:
-            if resume:
-                targets = self.unidentified(photo_id)
-            progress("identify", 0, len(targets))
-            with ThreadPoolExecutor(self.settings["lookup"]["parallel"]) as pool:
-                for done, _ in enumerate(pool.map(lambda s: self.identify(photo_id, s, model), targets), 1):
-                    progress("identify", done, len(targets))
+            progress("identify", 0, total)
+            lookups += [self.lookups.submit(look_up, s) for s in ready]
+        if reading:
+            image = photos.upright(self.photo_path(photo_id))
+            count = 0
+            with ThreadPoolExecutor(self.settings["runner"]["parallel"]) as pool:
+                for batch in itertools.batched(reading, BOOKS_BETWEEN_PAUSES):
+                    if count:
+                        pause()
+                        self.runner.load(model)  # urgent work may have used another model
+                    for sighting_id in pool.map(lambda s: self.read(image, photo_id, s, model) or s, batch):
+                        count += 1
+                        progress("read", count, len(reading))
+                        if "identify" in stages:
+                            lookups.append(self.lookups.submit(look_up, sighting_id))
+        return lookups
 
     def pace(self, stage: str) -> float | None:
         """Recent seconds per book, allowing for several being handled at once."""
@@ -243,7 +314,7 @@ class Pipeline:
         return row["seconds"] / parallel
 
     def _record(self, stage: str, model: str, version: str, started: float, **fields) -> int:
-        config = self.settings[{"find": "find", "read": "read", "identify": "lookup"}[stage]]
+        config = self.settings[{"find": "find", "match": "find", "read": "read", "identify": "lookup"}[stage]]
         return db.insert(self.con, "model_run", stage=stage, model=model, model_version=version,
                          settings=config, duration_s=round(time.monotonic() - started, 2), created_at=db.now(), **fields)
 
@@ -264,6 +335,26 @@ class Pipeline:
                 match = add_sighting(self.con, photo_id)
             add_evidence(self.con, match, "outline", {"quad": book["quad"]}, f"model:{NAME}", raw_score=book["score"],
                          model_run_id=run)
+
+    def match(self, photo_id: int) -> None:
+        """Look for earlier photos of the same shelf. Pictures never change, so each pair is compared once."""
+        started = time.monotonic()
+        def photo(row_id):
+            return self.con.execute("SELECT id, width, height FROM photo WHERE id = ?", (row_id,)).fetchone()
+        ours, found, compared = photo(photo_id), [], []
+        for row in self.con.execute("SELECT id FROM photo WHERE id < ? ORDER BY id DESC LIMIT ?", (photo_id, MAX_COMPARED)).fetchall():
+            self._check_running()
+            theirs = photo(row["id"])
+            matrices, matches = overlaps.align(self.photo_path(photo_id), self.photo_path(theirs["id"]))
+            compared.append([theirs["id"], matches])
+            if matrices:
+                found.append({"photo_id": theirs["id"], "matches": matches, "matrices": [overlaps.between_outlines(
+                    m, (ours["width"], ours["height"]), (theirs["width"], theirs["height"])) for m in matrices]})
+        run = self._record("match", overlaps.NAME, overlaps.VERSION, started, method="matching details", photo_id=photo_id,
+                           raw_output=compared)
+        for value in found:
+            db.insert(self.con, "evidence", subject_type="photo", subject_id=photo_id, type=SAME_SHELF, value=value, polarity=1,
+                      source=f"model:{overlaps.NAME}", model_run_id=run, created_at=db.now())
 
     def crop(self, image, sighting_id: int) -> bytes:
         """The book cut out along its outline and straightened."""

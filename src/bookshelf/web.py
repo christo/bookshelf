@@ -4,7 +4,6 @@ import itertools
 import json
 import re
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 from importlib.resources import files
@@ -21,9 +20,11 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import belief, db, photos
+from .copies import Copies, Seen, top_work
 from .openlibrary import AS_READ, save_edition, save_work, valid_isbn
 from .outline import reading_order
 from .pipeline import (
+    SAME_SHELF,
     STAGES,
     Job,
     Pipeline,
@@ -35,6 +36,7 @@ from .pipeline import (
     split_sightings,
     usable,
 )
+from .work import BACKGROUND, URGENT, Worker
 
 DATABASE = "bookshelf.sqlite"
 VIEW_LONG_SIDE = 2000
@@ -47,6 +49,7 @@ APP_HEADER = "x-bookshelf"
 VERSION_HEADER = "X-Bookshelf-Version"
 OUTDATED_PAGE = "Bookshelf has been updated. Please reload this page in your browser."
 BARCODE_SCORE = 0.97
+HOME = "home"
 TIME_PATTERNS = {
     "exact": r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?(\.\d+)?([+-]\d\d:\d\d|Z)?",
     "day": r"\d{4}-\d\d-\d\d", "month": r"\d{4}-\d\d", "year": r"\d{4}", "unknown": r""}
@@ -68,8 +71,12 @@ class LocationEdit(BaseModel):
 
 class RunRequest(BaseModel):
     model: str
-    stages: list[Literal["find", "read", "identify"]] = list(STAGES)
+    stages: list[Literal["find", "match", "read", "identify"]] = list(STAGES)
     sighting_id: int | None = None
+
+
+class SameShelf(BaseModel):
+    photo_id: int
 
 
 class Outline(BaseModel):
@@ -104,20 +111,22 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     db.initialise(con, settings["operator"])
     belief.ensure_weight(con, db.OPERATOR, belief.OPERATOR_WEIGHT)
     pipeline = Pipeline(con, settings, root)
-    worker = ThreadPoolExecutor(1)
+    worker = Worker()
     jobs: dict[int, Job] = {}
     book_jobs: dict[int, Job] = {}
     numbers = itertools.count()
+    batch_start = 0  # the queue shown covers work added since it was last empty
+    copies = Copies(con, pipeline.photo_path)
     write_lock = threading.Lock()
     version = code_version()
 
     @asynccontextmanager
     async def lifespan(_):
-        for photo in con.execute("SELECT id FROM photo ORDER BY id").fetchall():
+        for photo in con.execute("SELECT id FROM photo ORDER BY id DESC").fetchall():
             if stages := pipeline.remaining_stages(photo["id"]):
                 start(photo["id"], RunRequest(model=settings["default_model"], stages=stages), resume=True)
         yield
-        worker.shutdown(wait=False, cancel_futures=True)
+        worker.stop()
         pipeline.stop()
 
     app = FastAPI(title="Bookshelf", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -153,34 +162,60 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     def start(photo_id: int, request: RunRequest, resume: bool = False) -> None:
         if request.model not in settings["models"]:
             raise HTTPException(httpx.codes.BAD_REQUEST, "Unknown model")
+        nonlocal batch_start
         queue, key = (book_jobs, request.sighting_id) if request.sighting_id else (jobs, photo_id)
         if key in queue and queue[key].active:
             raise HTTPException(httpx.codes.CONFLICT, "Already being processed")
-        job = queue[key] = Job(request.stages, next(numbers))
+        number = next(numbers)
+        if not any(j.active for j in all_jobs()):
+            batch_start = number
+        job = queue[key] = Job(request.stages, number, BACKGROUND if resume else URGENT)
+
+        def finish_after(lookups):
+            """The next photo can start while this one's lookups finish."""
+            left, lock = len(lookups), threading.Lock()
+
+            def finished(_):
+                nonlocal left
+                with lock:
+                    left -= 1
+                    last = left == 0
+                if last:
+                    failed = next((e for f in lookups if (e := None if f.cancelled() else f.exception())), None)
+                    job.finish(failed and (str(failed) or repr(failed)))
+            for lookup in lookups:
+                lookup.add_done_callback(finished)
+            if not lookups:
+                job.finish()
 
         def work():
             try:
-                pipeline.run(photo_id, request.model, request.stages,
-                             [request.sighting_id] if request.sighting_id else None, resume, job.update)
-                job.finish()
+                finish_after(pipeline.run(photo_id, request.model, request.stages,
+                                          [request.sighting_id] if request.sighting_id else None, resume, job.update,
+                                          worker.let_urgent_in if resume else lambda: None))
             except Exception as error:  # shown in the app: one bad run must not stop the queue
                 job.finish(str(error) or repr(error))
-        worker.submit(work)
+        worker.submit(work, number, job.priority)
+
+    def all_jobs() -> list[Job]:
+        return [*jobs.values(), *book_jobs.values()]
 
     def describe_job(queue: dict[int, Job], key: int) -> dict | None:
         job = queue.get(key)
         return job and {
             "active": job.active, "stage": job.stage, "stages": job.stages, "done": job.done, "total": job.total,
             "error": job.error, "seconds_left": job.seconds_left(pipeline.pace) if job.active else None,
-            "ahead": sum(j.active and j.number < job.number for j in [*jobs.values(), *book_jobs.values()])}
+            "ahead": sum(
+                j.active and (j.priority, j.number) < (job.priority, job.number) for j in all_jobs())}
 
-    def describe_photo(photo) -> dict:
+    def describe_photo(photo, seen: Seen) -> dict:
         taken, where = db.latest(con, "photo_time", photo["id"]), db.latest(con, "photo_location", photo["id"])
         place = need("place", where["place_id"]) if where and where["place_id"] else None
         return dict(photo) | {
             "time": dict(taken), "location": dict(where) | {
                 "place_name": place["name"] if place else "", "place_type": place["type"] if place else "unknown"},
-            "book_count": len(sightings_of(con, photo["id"])), "job": describe_job(jobs, photo["id"])}
+            "book_count": len(sightings_of(con, photo["id"])),
+            "overlaps": [{"photo_id": p, "books": n} for p, n in seen.overlapping(photo["id"]).items()], "job": describe_job(jobs, photo["id"])}
 
     def named(candidates: list[dict], table: str) -> list[dict]:
         for c in candidates:
@@ -203,14 +238,23 @@ def create_app(settings: dict, root: Path) -> FastAPI:
                 "works": named(belief.current(con, sighting_id, "work"), "work"),
                 "editions": named(belief.current(con, sighting_id, "edition"), "edition")}
 
+    def describe_in_photo(photo_id: int, sighting_id: int, seen: Seen) -> dict:
+        """A book, with a clearer view of it from another photo where there is one."""
+        book, better = describe_sighting(sighting_id), None
+        best_photo, best = seen.best_view(photo_id, sighting_id)
+        if best != sighting_id and (work := top_work(con, best)) and work["p"] > (top_work(con, sighting_id) or {"p": 0})["p"]:
+            better = {"photo_id": best_photo, "sighting_id": best, "work": named([work], "work")[0]}
+        return book | {"better": better, "also_in": [p for p in seen.groups.get(sighting_id, {}) if p != photo_id]}
+
     @app.get("/api/config")
     def config():
-        return {"default_model": settings["default_model"], "lookup": settings["lookup"]["enabled"], "google": pipeline.library.google.enabled,
+        return {"default_model": settings["default_model"], "lookup": settings["lookup"]["enabled"], "sure": belief.SURE, "google": pipeline.library.google.enabled,
                 "models": [{"name": m, "available": pipeline.runner.available(m)} for m in settings["models"]]}
 
     @app.get("/api/photos")
     def list_photos():
-        return [describe_photo(p) for p in con.execute("SELECT * FROM photo ORDER BY id DESC").fetchall()]
+        seen = copies.current()
+        return [describe_photo(p, seen) for p in con.execute("SELECT * FROM photo ORDER BY id DESC").fetchall()]
 
     @app.post("/api/photos")
     def upload(file: UploadFile, model: str | None = None):
@@ -237,12 +281,64 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         start(photo_id, RunRequest(model=model or settings["default_model"]))
         return {"id": photo_id, "duplicate": False, "needs_location": where is None}
 
+    @app.get("/api/queue")
+    def queue():
+        """Everything added since the queue was last empty, for the summary at the top of each page."""
+        batch = [j for j in all_jobs() if j.number >= batch_start] if any(j.active for j in all_jobs()) else []
+
+        def lane(stage):
+            involved = [j for j in batch if stage in j.stages]
+            counts = [j.counts[stage] for j in involved if stage in j.counts]
+            return {"stage": stage, "done": sum(d for d, _ in counts), "total": sum(t for _, t in counts),
+                    "uncounted": sum(j.active and stage not in j.counts for j in involved)}
+        active = [j for j in batch if j.active]
+        left = [j.seconds_left(pipeline.pace) for j in active]
+        return {"active": len(active), "lanes": [lane(s) for s in ("find", "read", "identify")],
+                "photos": [{"id": p} | describe_job(jobs, p) for p, j in jobs.items() if j.active],
+                "seconds_left": None if None in left else sum(left)}
+
+    @app.get("/api/books")
+    def books():
+        """One entry per copy at home. Elsewhere, stock of the same title is one entry."""
+        seen, listed, entries = copies.current(), set(), {}
+        for photo in con.execute("SELECT * FROM photo ORDER BY id DESC").fetchall():
+            about = describe_photo(photo, seen)
+            for s in sightings_of(con, photo["id"]):
+                if next((c["p"] for c in belief.current(con, s, "is_book") if c["candidate"] == belief.NO), 0) > 0.5:
+                    continue
+                group = seen.groups.get(s, {photo["id"]: s})
+                best_photo, best = seen.best_view(photo["id"], s)
+                if best in listed:
+                    continue
+                listed.add(best)
+                work = top_work(con, best)
+                sure = work and work["p"] >= belief.SURE
+                key = (about["location"]["place_id"], work["candidate"]) if sure else best
+                entry = entries.setdefault(key, {
+                    "photo_id": best_photo, "book": describe_sighting(best), "time": about["time"],
+                    "location": about["location"], "photos": set(), "per_photo": {}})
+                entry["photos"] |= group.keys()
+                for p in group:
+                    entry["per_photo"][p] = entry["per_photo"].get(p, 0) + 1
+        # Copies side by side in one photo are certainly different ones. Across photos they may be one seen twice.
+        return [e | {"photos": len(e["photos"]), "copies":
+                     max(e["per_photo"].values()) if e["location"]["place_type"] == HOME else 1} for e in entries.values()]
+
+    @app.post("/api/photos/{photo_id}/different-shelf")
+    def different_shelf(photo_id: int, other: SameShelf):
+        need("photo", photo_id)
+        need("photo", other.photo_id)
+        db.insert(con, "evidence", subject_type="photo", subject_id=photo_id, type=SAME_SHELF, polarity=-1,
+                  value={"photo_id": other.photo_id}, source=db.OPERATOR, method="by eye", created_at=db.now())
+        return {"ok": True}
+
     @app.get("/api/photos/{photo_id}")
     def get_photo(photo_id: int):
-        photo = describe_photo(need("photo", photo_id))
-        books, cut = (reading_order([describe_sighting(s) for s in part]) for part in split_sightings(con, photo_id))
+        seen = copies.current()
+        photo = describe_photo(need("photo", photo_id), seen)
+        books, cut = (reading_order([describe_in_photo(photo_id, s, seen) for s in part]) for part in split_sightings(con, photo_id))
         return photo | {
-            "books": books, "partial": cut,
+            "books": books, "partial": cut, "cut_sides": seen.cut_sides(photo_id),
             "time_history": rows("SELECT * FROM photo_time WHERE photo_id = ? ORDER BY id", photo_id),
             "location_history": rows("SELECT l.*, p.name AS place_name FROM photo_location l LEFT JOIN place p "
                                      "ON p.id = l.place_id WHERE photo_id = ? ORDER BY l.id", photo_id)}
@@ -334,7 +430,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
                                         "question = 'work' ORDER BY id", (sighting_id,)).fetchall()]
         errors = rows("SELECT stage, model, error, created_at FROM model_run WHERE sighting_id = ? AND error IS NOT NULL",
                       sighting_id)
-        return describe_sighting(sighting_id) | {
+        return describe_in_photo(sighting["photo_id"], sighting_id, copies.current()) | {
             "photo_id": sighting["photo_id"], "trail": trail, "history": history, "errors": errors}
 
     @app.get("/api/sightings/{sighting_id}/crop")

@@ -1,7 +1,7 @@
 # Bookshelf
 
 Local test bench for one question: which books are in these shelf photos, where, when, and how sure are we?
-The full specification is in [SPEC.md](SPEC.md). Milestone 1 is built.
+The full specification is in [SPEC.md](SPEC.md). Milestone 1 is built, and overlapping photos of a shelf are joined (part of milestone 5).
 
 ## Install on a new computer
 
@@ -60,10 +60,13 @@ api_key = "..."
 | --- | --- |
 | `settings.toml` | models, limits, lookup |
 | `src/bookshelf/outline.py` | traces each book in a photo |
+| `src/bookshelf/overlaps.py` | lines up photos of the same shelf |
+| `src/bookshelf/copies.py` | decides which books in different photos are the same copy |
+| `src/bookshelf/work.py` | lets new photos go ahead of background work |
 | `data/originals` | photos as uploaded, stored by hash |
 | `data/bookshelf.sqlite` | everything else; evidence is append-only |
 | `src/bookshelf/belief.py` | how evidence becomes probability |
-| `src/bookshelf/pipeline.py` | outline, read, identify |
+| `src/bookshelf/pipeline.py` | outline, match with other photos, read, identify |
 
 ## Licence
 

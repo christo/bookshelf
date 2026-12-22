@@ -30,6 +30,7 @@ OTHER = "other"
 YES, NO = "yes", "no"
 ANY_TYPE = "*"
 BOOK_PRIOR_SCORE = 2.0
+SURE = 0.8  # shown as identified
 
 
 def weight(con: db.Database, source: str, evidence_type: str) -> float:

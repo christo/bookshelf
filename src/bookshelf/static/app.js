@@ -1,9 +1,10 @@
 import { outlineEditor } from "./editor.js";
-const OTHER = "other", SURE = 0.8, POLL_MS = 1500, NOTICE_MS = 5000, LOCATE_MS = 10000, SCALE = 1000;
-const view = document.getElementById("view"), notice = document.getElementById("notice");
+const OTHER = "other", POLL_MS = 1500, NOTICE_MS = 5000, LOCATE_MS = 10000, SCALE = 1000;
+const view = document.getElementById("view"), notice = document.getElementById("notice"), queueStrip = document.getElementById("queue");
 const pct = p => p == null ? "" : p > 0.99 ? ">99%" : p < 0.01 ? "<1%" : `${Math.round(p * 100)}%`;
-const STEPS = { find: "Outline books", read: "Read them", identify: "Look them up" };
-let config, timer, noticeTimer, visit = 0, shown = [], outdated = false;
+const LANES = { find: ["Outlining", "photo"], read: ["Reading", "book"], identify: ["Looking up", "book"] };
+const HOME = "home", PLACE_CHOICES = 4, QUEUE_SHOWN = 4;
+let config, uploading, queueTimer, timer, noticeTimer, visit = 0, shown = [], outdated = false;
 let version = new URL(import.meta.url).searchParams.get("v");
 
 function el(tag, props = {}, ...children) {
@@ -72,6 +73,7 @@ function jobText(job) {
   if (job.stage === "waiting") return job.ahead ? `Waiting for ${plural(job.ahead, "photo")} ahead` : "Starting";
   if (job.stage === "load") return "Starting the model";
   if (job.stage === "find") return "Outlining books";
+  if (job.stage === "match") return "Comparing with other photos";
   return `${job.stage === "read" ? "Reading" : "Looking up"} book ${Math.min(job.done + 1, job.total)} of ${job.total}`;
 }
 function jobBar(job) {
@@ -79,79 +81,143 @@ function jobBar(job) {
   if (job.total) bar.value = job.done / job.total;
   return bar;
 }
-function jobPanel(job) {
-  const at = job.stages.indexOf(job.stage);
-  return el("section", { className: "working" },
-    el("div", { className: "row" }, el("span", { className: "spinner", "aria-hidden": "true" }), el("strong", {}, `${jobText(job)}…`),
-      el("span", { className: "soft" }, job.seconds_left != null ? minutes(job.seconds_left) : "Usually a minute or two for one shelf, longer if crowded")),
-    jobBar(job),
-    el("ol", { className: "steps" }, job.stages.map((s, i) => el("li", { className: i < at ? "done" : i === at ? "now" : "" }, `${i < at ? "✓ " : ""}${STEPS[s]}`))),
-    el("p", {}, "Nothing to do yet. You can leave this page or close your phone, as long as the laptop stays awake."),
-    el("p", { className: "soft" }, "Books appear below as they are read. If you like, add the time and place while you wait."));
+const jobPanel = job => el("section", { className: "working" },
+  el("div", { className: "row" }, el("span", { className: "spinner", "aria-hidden": "true" }), el("strong", {}, `${jobText(job)}…`),
+    job.seconds_left != null ? el("span", { className: "soft" }, minutes(job.seconds_left)) : null),
+  jobBar(job));
+
+// The strip at the top of every page: what is uploading, being outlined, read and looked up.
+function lane({ stage, done, total, uncounted }) {
+  const [label, unit] = LANES[stage], more = uncounted && stage !== "find" ? "+" : "";
+  const all = stage === "find" ? total + uncounted : total;
+  const text = all ? `${done} of ${all}${more} ${unit}s` : "waiting";
+  return el("div", { className: `lane ${all && done === all && !more ? "done" : ""}` }, el("span", {}, label),
+    el("progress", { max: all || 1, value: done, "aria-label": `${label}: ${text}` }), el("span", { className: "soft" }, text));
+}
+function queueItem(photo) {
+  const share = photo.stage === "find" || !photo.total ? 0 : photo.done / photo.total;
+  return el("a", { href: `#/photo/${photo.id}`, className: `queued ${photo.stage === "waiting" ? "" : "now"}`, "aria-label": `Photo ${photo.id}: ${jobText(photo)}` },
+    el("img", { src: `/api/images/${photo.id}?thumb=true`, alt: "" }), el("progress", { max: 1, value: share, "aria-hidden": "true" }));
+}
+async function watchQueue() {
+  clearTimeout(queueTimer);
+  let queue;
+  try { queue = await api("queue"); } catch { queueTimer = setTimeout(watchQueue, POLL_MS); return; }
+  const parts = [];
+  if (uploading) parts.push(el("div", { className: "row uploading" }, el("img", { src: uploading.preview, alt: "", onerror: e => e.target.remove() }),
+    el("div", { className: "grow" }, el("strong", {}, `Uploading photo ${uploading.done + 1} of ${uploading.total}…`),
+      el("progress", { max: uploading.total, value: uploading.done, "aria-label": "Upload progress" }), el("div", { className: "soft" }, "Keep this page open until it finishes."))));
+  if (queue.active) parts.push(el("div", { className: "lanes" }, queue.lanes.filter(l => l.total || l.uncounted).map(lane)),
+    el("div", { className: "row" }, queue.photos.slice(0, QUEUE_SHOWN).map(queueItem),
+      queue.photos.length > QUEUE_SHOWN ? el("span", { className: "soft" }, `+${queue.photos.length - QUEUE_SHOWN} waiting`) : null, queue.seconds_left ? el("span", { className: "soft" }, minutes(queue.seconds_left)) : null));
+  queueStrip.replaceChildren(...parts);
+  if (queue.active || uploading) queueTimer = setTimeout(watchQueue, POLL_MS);
+}
+
+async function addPhotos(event) {
+  const files = [...event.target.files], from = visit, failed = [], added = [];
+  if (!files.length || uploading) { if (uploading) say("Still uploading the last photos"); return; }
+  uploading = { total: files.length, done: 0 };
+  for (const file of files) {
+    uploading.preview = URL.createObjectURL(file);
+    watchQueue();
+    try {
+      const photo = await api("photos", upload(file));
+      added.push(photo.id);
+      if (photo.duplicate) say(`${file.name} is already here`);
+      if (photo.needs_location) await assumeHere(photo.id);
+    } catch (error) { failed.push(`${file.name}: ${error.message}`); }
+    URL.revokeObjectURL(uploading.preview);
+    uploading.done += 1;
+  }
+  uploading = null;
+  event.target.value = "";
+  watchQueue();
+  if (failed.length) say(`Not uploaded: ${failed.join("; ")}`);
+  if (!added.length) return;
+  // Someone who has moved on to another page meanwhile is left there.
+  if (from === visit) location.hash = added.length === 1 ? `#/photo/${added[0]}` : `#/added/${added.join(",")}`;
+  else if (!failed.length) say(`${plural(added.length, "photo")} added`);
+}
+const addButtons = primary => [
+  filePicker(primary, addPhotos, { capture: "environment" }, "button primary"), filePicker("Choose photos", addPhotos, { multiple: true })];
+
+const DIRECTIONS = { left: "to the left", right: "to the right", top: "higher up", bottom: "lower down" };
+function advice(photos) {
+  if (photos.some(p => p.job?.active && !p.books.length)) return "No need to wait: add the next one now. Let photos overlap by about a third so they can be joined.";
+  const [photo, side, count] = photos.flatMap(p => Object.entries(p.cut_sides).map(([side, n]) => [p, side, n])).sort((a, b) => b[2] - a[2])[0];
+  if (!count) return "Every book here is seen whole. Add the next shelf, or a closer photo of any that are hard to read.";
+  return `${plural(count, "book")} ${count === 1 ? "is" : "are"} cut off at the ${side}${photos.length > 1 ? ` of photo ${photo.id}` : ""}. Take one ${DIRECTIONS[side]}, keeping about a third of this photo in view so the two can be joined.`;
+}
+function placeQuestion(photos, places) {
+  const unplaced = photos.filter(p => !p.location.place_name);
+  if (!unplaced.length || !places.length) return null;
+  return el("div", { className: "row" }, el("span", {}, "Where is this?"), places.slice(0, PLACE_CHOICES).map(place => el("button", { onclick: attempt(async () => {
+    for (const { id, location: l } of unplaced) await api(`photos/${id}/location`, { place_name: place.name, place_type: place.type,
+      latitude: l.latitude, longitude: l.longitude, accuracy_m: l.accuracy_m, source: "user" });
+    await render(); say(`Saved: ${place.name}`); }) }, place.name)));
+}
+function nextCard(photos, places) {
+  const unsure = photos.flatMap(p => p.books.filter(b => !(bookName(b).p >= config.sure)).map(b => [p.id, b.id]));
+  const busy = photos.some(p => p.job?.active);
+  return el("section", { className: "next" }, el("h2", {}, "Next"), el("p", {}, advice(photos)), el("div", { className: "row" }, addButtons("Take next photo"),
+    !busy && unsure.length ? el("button", { onclick: () => { location.hash = `#/photo/${unsure[0].join("/")}`; } }, `Check ${plural(unsure.length, "unsure book")}`) : null),
+    placeQuestion(photos, places));
 }
 function bookName(book, busy) {
-  const best = book.works[0];
-  if (best && best.candidate !== OTHER) return { title: best.title, detail: best.detail, p: best.p };
+  const best = book.better?.work ?? book.works[0], clearer = book.better ? `clearer in photo ${book.better.photo_id}` : "";
+  if (best && best.candidate !== OTHER) return { title: best.title, detail: [best.detail, clearer].filter(Boolean).join(" · "), p: best.p };
   const text = book.read?.title || book.read?.text;
   if (busy && !best) return { title: text || "Book found", detail: book.read ? "Not looked up yet" : "Not read yet", p: null };
   return { title: text ? `Unknown: “${text}”` : "Unknown book", detail: "", p: null };
 }
 
+function photoCard(p) {
+  return el("a", { className: "card", href: `#/photo/${p.id}` },
+    el("img", { src: `/api/images/${p.id}?thumb=true`, alt: `Photo ${p.id}`, loading: "lazy" }),
+    el("div", {}, el("strong", {}, p.job?.active ? jobText(p.job) : p.job?.error ? "Stopped: open to retry" : plural(p.book_count, "book")),
+      p.job?.active && p.job.stage !== "waiting" ? jobBar(p.job) : null,
+      el("div", { className: "soft" }, p.job?.seconds_left != null ? minutes(p.job.seconds_left) : `${whenText(p.time)} · ${whereText(p.location)}`),
+      p.overlaps.length ? el("div", { className: "soft" }, `Same shelf as ${overlapNames(p)}`) : null));
+}
+const overlapNames = p => p.overlaps.map(o => `photo ${o.photo_id}`).join(", ");
 async function photosView() {
-  const status = el("div"), grid = el("div", { className: "grid" });
-  let uploading = false;
-  const add = async event => {
-    const files = [...event.target.files];
-    if (!files.length) return;
-    uploading = true;
-    poll(refresh);
-    const failed = [];
-    let last;
-    for (const [i, file] of files.entries()) {
-      status.replaceChildren(el("section", { className: "working uploading" },
-        el("div", { className: "row" }, el("span", { className: "spinner", "aria-hidden": "true" }), el("strong", {}, `Uploading photo ${i + 1} of ${files.length}…`)),
-        el("progress", { max: files.length, value: i, "aria-label": "Upload progress" }), el("p", {}, "Keep this page open until the upload finishes.")));
-      try { last = await api("photos", upload(file)); if (last.needs_location) await assumeHere(last.id); if (last.duplicate) say(`${file.name} is already here`); }
-      catch (error) { failed.push(`${file.name}: ${error.message}`); }
-    }
-    uploading = false;
-    event.target.value = "";
-    if (failed.length) say(`Not uploaded: ${failed.join("; ")}`);
-    if (files.length === 1 && last && view.contains(grid)) location.hash = `#/photo/${last.id}`;
-    else await refresh();
-  };
+  const grid = el("div", { className: "grid" });
   const refresh = async () => {
-    const photos = await api("photos"), active = photos.filter(p => p.job?.active);
+    const photos = await api("photos");
     if (!grid.isConnected) return;
-    grid.replaceChildren(...photos.length ? photos.map(p => el("a", { className: "card", href: `#/photo/${p.id}` },
-      el("img", { src: `/api/images/${p.id}?thumb=true`, alt: `Photo ${p.id}`, loading: "lazy" }),
-      el("div", {}, el("strong", {}, p.job?.active ? jobText(p.job) : p.job?.error ? "Stopped: open to retry" : plural(p.book_count, "book")),
-        p.job?.active && p.job.stage !== "waiting" ? jobBar(p.job) : null,
-        el("div", { className: "soft" }, p.job?.seconds_left != null ? minutes(p.job.seconds_left) : `${whenText(p.time)} · ${whereText(p.location)}`))))
-      : [el("p", {}, "No photos yet. Add one of a shelf, a stack or a single book.")]);
-    if (!uploading) status.replaceChildren(...active.length ? [el("section", { className: "working" },
-      el("div", { className: "row" }, el("span", { className: "spinner", "aria-hidden": "true" }), el("strong", {}, `Working through ${plural(active.length, "photo")}, one at a time`)),
-      el("p", {}, "Nothing to do yet. You can add more photos, open one to see its progress, or come back later."))] : []);
-    if (active.length || uploading) poll(refresh);
+    grid.replaceChildren(...photos.length ? photos.map(photoCard) : [el("p", {}, "No photos yet. Add one of a shelf, a stack or a single book.")]);
+    if (photos.some(p => p.job?.active)) poll(refresh);
   };
-  fill(view, el("h1", {}, "Photos"),
-    el("div", { className: "row" }, filePicker("Add photos", add, { multiple: true }, "button primary"),
-      filePicker("Take photo", add, { capture: "environment" })),
-    config.lookup ? el("p", { className: "soft" }, `Photos stay on the laptop. Text read from spines is sent to Open Library${config.google ? " and Google Books" : ""} to look up titles.`) : null,
-    status, grid);
+  fill(view, el("h1", {}, "Photos"), el("div", { className: "row" }, addButtons("Take photo")),
+    config.lookup ? el("p", { className: "soft" }, `Photos stay on the laptop. Text read from spines is sent to Open Library${config.google ? " and Google Books" : ""} to look up titles.`) : null, grid);
+  await refresh();
+}
+// Where several photos arrive together: what happened to each, and what to do next.
+async function addedView(ids) {
+  const grid = el("div", { className: "grid" }), next = el("div"), heading = el("h1"), places = await api("places");
+  const refresh = async () => {
+    const photos = await Promise.all(ids.map(id => api(`photos/${id}`)));
+    if (!grid.isConnected) return;
+    heading.textContent = `${plural(photos.length, "photo")} added`;
+    next.replaceChildren(nextCard(photos, places));
+    grid.replaceChildren(...photos.map(photoCard));
+    if (photos.some(p => p.job?.active)) poll(refresh);
+  };
+  fill(view, heading, next, grid);
   await refresh();
 }
 
 async function booksView() {
-  const photos = await Promise.all((await api("photos")).map(p => api(`photos/${p.id}`)));
-  const list = photos.flatMap(p => p.books.filter(b => b.is_book == null || b.is_book >= 0.5).map(b => ({ p, b, n: bookName(b) })));
+  const list = (await api("books")).map(entry => ({ ...entry, n: bookName(entry.book) }));
   const items = el("ol", { className: "books" });
   const show = filter => items.replaceChildren(...list.filter(x => `${x.n.title} ${x.n.detail}`.toLowerCase().includes(filter.toLowerCase()))
-    .map(({ p, b, n }) => el("li", {}, el("button", { onclick: () => { location.hash = `#/photo/${p.id}/${b.id}`; } },
-      el("span", {}, n.title, el("div", { className: "soft" }, [n.detail, whereText(p.location), whenText(p.time)].filter(Boolean).join(" · "))),
+    .map(({ photo_id, book, n, location: where, time, photos, copies }) => el("li", {}, el("button", { onclick: () => { location.hash = `#/photo/${photo_id}/${book.id}`; } },
+      el("span", {}, n.title, copies > 1 ? el("strong", {}, ` · ${copies} copies`) : null,
+        el("div", { className: "soft" }, [n.detail, whereText(where), whenText(time), photos > 1 && `in ${photos} photos`].filter(Boolean).join(" · "))),
       el("span", { className: "pct" }, pct(n.p))))));
-  fill(view, el("h1", {}, `${list.length} books seen`),
-    el("p", { className: "soft" }, "One entry per spine per photo. The same book in two photos is listed twice until photo matching is built."),
+  fill(view, el("h1", {}, plural(list.length, "book")),
+    el("p", { className: "soft" }, "A book seen in several overlapping photos is listed once. Extra copies are counted only at places marked as home."),
     el("input", { type: "search", placeholder: "Filter by title or author", "aria-label": "Filter books", oninput: e => show(e.target.value) }), items);
   show("");
 }
@@ -196,20 +262,20 @@ function shapeLikeNeighbour(books, x, y) {
 }
 
 async function photoView(id, bookId) {
-  const [photo, book] = await Promise.all([api(`photos/${id}`), bookId ? api(`sightings/${bookId}`) : null]);
+  const [photo, book, places] = await Promise.all([api(`photos/${id}`), bookId ? api(`sightings/${bookId}`) : null, api("places")]);
   if (book && book.photo_id !== +id) throw new Error("That book is in another photo");
   const model = el("select", { "aria-label": "Model" }, config.models.map(m => el("option", { value: m.name, disabled: !m.available }, m.available ? m.name : `${m.name} (not installed)`)));
   model.value = config.default_model;
   const run = (stages, sighting_id) => attempt(async () => { await api(`photos/${id}/run`, { model: model.value, stages, sighting_id }); await render(); });
   const overlay = svg("svg", { viewBox: `0 0 ${SCALE} ${SCALE}`, preserveAspectRatio: "none", "aria-hidden": "true" });
   const drawOutlines = (books, busy) => overlay.replaceChildren(...books.map(b => {
-    const sure = bookName(b, busy).p >= SURE;
+    const sure = bookName(b, busy).p >= config.sure;
     const rect = svg("polygon", { points: b.quad.map(p => p.join(",")).join(" "), class: `${sure ? "sure" : "unsure"} ${b.id === +bookId ? "on" : ""}` });
     rect.addEventListener("click", () => { location.hash = `#/photo/${id}/${b.id}`; });
     return rect;
   }));
   const frame = el("div", { className: "photo" }, el("img", { src: `/api/images/${id}`, alt: `Photo ${id}` }), overlay);
-  const side = el("div");
+  const side = el("div", { className: "chosen" });
   const edit = (quad, save) => {
     const others = photo.books.map(b => b.quad).filter(q => q !== quad);
     side.replaceChildren(outlineEditor({ el, svg, photo, quad, others, oncancel: render, onconfirm: q => attempt(() => save(q))() }));
@@ -234,14 +300,26 @@ async function photoView(id, bookId) {
   const editor = el("details", { className: "editor" }, el("summary", { className: "button" }, "Edit time and place"),
     el("h2", {}, "Time taken"), timeForm(photo), el("h2", {}, "Place"), await placeForm(photo),
     el("p", { className: "soft" }, `Earlier values are kept: ${plural(photo.time_history.length - 1, "time")}, ${plural(photo.location_history.length - 1, "place")}.`));
-  const status = el("div"), count = el("h2"), list = el("ol", { className: "books" }), cut = el("details");
+  const status = el("div"), next = el("div"), count = el("h2"), list = el("ol", { className: "books" }), cut = el("details");
   const entries = (books, busy) => books.map(b => { const n = bookName(b, busy);
       return el("li", {}, el("button", { "aria-current": String(b.id === +bookId), onclick: () => { location.hash = `#/photo/${id}/${b.id}`; } },
         el("span", {}, b.is_book < 0.5 && b.is_book != null ? `Probably not a book: ${n.title}` : n.title, el("div", { className: "soft" }, n.detail)),
         el("span", { className: "pct" }, pct(n.p)))); });
+  // Shops stock several of a title. Only at home does each copy matter.
+  const onePerTitle = books => {
+    if (photo.location.place_type === HOME) return books;
+    const titles = new Set();
+    return books.filter(b => {
+      const work = b.better?.work ?? b.works[0], sure = work?.p >= config.sure && work.candidate !== OTHER;
+      const repeat = sure && titles.has(work.candidate) && b.id !== +bookId;
+      if (sure) titles.add(work.candidate);
+      return !repeat;
+    });
+  };
+  const showNext = latest => next.replaceChildren(...book ? [] : [nextCard([latest], places), ...overlapPanel(latest)]);
   const showBooks = (books, partial, busy) => {
     count.textContent = `${plural(books.length, "book")} in this photo`;
-    list.replaceChildren(...entries(books, busy));
+    list.replaceChildren(...entries(onePerTitle(books), busy));
     cut.hidden = !partial.length;
     cut.replaceChildren(el("summary", {}, `${plural(partial.length, "piece")} cut off by the photo's edge`),
       el("p", { className: "soft" }, "Usually books on another shelf, so they are left out. Correct one to include it."),
@@ -252,21 +330,22 @@ async function photoView(id, bookId) {
   const follow = async () => {
     const latest = await api(`photos/${id}`), running = latest.job?.active;
     if (!status.isConnected) return;
-    if (running) { status.replaceChildren(jobPanel(latest.job)); showBooks(latest.books, latest.partial, true); poll(follow); }
+    if (running) { status.replaceChildren(jobPanel(latest.job)); showBooks(latest.books, latest.partial, true); if (!isEditing()) showNext(latest); poll(follow); }
     else if (isEditing()) status.replaceChildren(el("section", { className: "working" }, el("p", {}, "Finished. "), el("button", { className: "primary", onclick: render }, "Show results")));
     else { await render(); say(latest.job?.error ? "Processing stopped" : `Finished: ${plural(latest.books.length, "book")} found. Tap any book to check or correct it.`); }
   };
-  fill(view, el("h1", {}, `Photo ${id}`), el("dl", { className: "facts" },
-      el("dt", {}, "Taken"), el("dd", {}, whenText(photo.time), photo.time.taken_at ? el("div", { className: "soft" }, sourceText(photo.time)) : null),
-      el("dt", {}, "Place"), el("dd", {}, photo.location.place_name || (photo.location.latitude == null ? "Unknown" : "Not named yet"),
-        photo.location.latitude == null ? null : el("div", { className: "soft" }, `${nearText(photo.location)} (${sourceText(photo.location)})`))),
-    editor,
-    job?.error ? el("p", { className: "warn" }, `Processing stopped: ${job.error}. Press “Outline and read again” to retry.`) : null, status,
+  fill(view, el("h1", {}, `Photo ${id}`),
+    job?.error ? el("p", { className: "warn" }, `Processing stopped: ${job.error}. Press “Outline and read again” to retry.`) : null,
     el("div", { className: "split" },
-      el("div", { className: "stick" }, frame,
+      el("div", { className: "stick" }, frame, status),
+      el("div", {}, side, next, count, list, cut,
         el("div", { className: "row" }, el("button", { onclick: addMissed }, "Add a missed book"), model,
-          el("button", { disabled: busy, onclick: run(["find", "read", "identify"]), title: "Outlines and reads every book again. Your corrections are kept." }, "Outline and read again"))),
-      el("div", {}, side, count, list, cut)));
+          el("button", { disabled: busy, onclick: run(["find", "read", "identify"]), title: "Outlines and reads every book again. Your corrections are kept." }, "Outline and read again")),
+        el("dl", { className: "facts" },
+          el("dt", {}, "Taken"), el("dd", {}, whenText(photo.time), photo.time.taken_at ? el("div", { className: "soft" }, sourceText(photo.time)) : null),
+          el("dt", {}, "Place"), el("dd", {}, photo.location.place_name || (photo.location.latitude == null ? "Unknown" : "Not named yet"),
+            photo.location.latitude == null ? null : el("div", { className: "soft" }, `${nearText(photo.location)} (${sourceText(photo.location)})`))),
+        editor)));
   if (book) {
     const at = photo.books.findIndex(b => b.id === book.id), go = step => { const next = photo.books[at + step]; return el("button", { disabled: !next, onclick: () => { location.hash = `#/photo/${id}/${next.id}`; } }, step < 0 ? "Previous book" : "Next book"); };
     const adjust = () => edit(photo.books[at]?.quad ?? book.quad, async quad => {
@@ -276,6 +355,7 @@ async function photoView(id, bookId) {
     side.replaceChildren(el("div", { className: "row" }, go(-1), go(1)), bookPanel(book, { busy: busy || book.job?.active, adjust, again: attempt(async () => { await readAgain(book.id); await render(); }) }));
   }
   showBooks(photo.books, photo.partial, busy);
+  showNext(photo);
   if (!busy && book?.job?.active) {
     const followBook = async () => {
       const latest = await api(`sightings/${book.id}`);
@@ -285,6 +365,13 @@ async function photoView(id, bookId) {
     poll(followBook);
   }
   if (busy) { status.replaceChildren(jobPanel(job)); poll(follow); }
+}
+
+function overlapPanel(photo) {
+  return photo.overlaps.map(({ photo_id, books }) => el("section", { className: "overlap" },
+    el("a", { href: `#/photo/${photo_id}` }, el("img", { src: `/api/images/${photo_id}?thumb=true`, alt: `Photo ${photo_id}` })),
+    el("div", {}, el("strong", {}, `Same shelf as photo ${photo_id}`), el("div", { className: "soft" }, `${plural(books, "book")} in both, counted once.`),
+      el("button", { onclick: attempt(async () => { await api(`photos/${photo.id}/different-shelf`, { photo_id }); await render(); say("Kept as separate shelves"); }) }, "Not the same shelf"))));
 }
 
 const TRAIL = {
@@ -314,7 +401,10 @@ function bookPanel(book, { busy, adjust, again }) {
   });
   const isbn = el("input", { placeholder: "ISBN", "aria-label": "ISBN", inputMode: "numeric", required: true });
   const scanned = async result => { await render(); say(result.message); };
-  return el("section", {}, el("h1", {}, bookName(book).title), el("img", { className: "crop", src: `/api/sightings/${book.id}/crop?${book.quad.flat()}`, alt: "Crop of this book" }),
+  return el("section", {}, el("h1", {}, bookName(book).title),
+    book.also_in.length ? el("p", { className: "soft" }, `Also in ${book.also_in.map(p => `photo ${p}`).join(", ")}. `,
+      book.better ? el("a", { href: `#/photo/${book.better.photo_id}/${book.better.sighting_id}` }, `See it in photo ${book.better.photo_id}, where it is clearer`) : null) : null,
+    el("img", { className: "crop", src: `/api/sightings/${book.id}/crop?${book.quad.flat()}`, alt: "Crop of this book" }),
     book.read ? el("p", { className: "soft" }, `Reads: ${book.read.text || "nothing legible"}`) : null,
     book.job?.active ? el("div", { className: "row" }, el("span", { className: "spinner", "aria-hidden": "true" }), jobText(book.job)) : null,
     book.errors.length ? el("p", { className: "warn" }, `Last problem: ${book.errors.at(-1).error}`) : null,
@@ -338,7 +428,7 @@ function bookPanel(book, { busy, adjust, again }) {
         el("li", {}, h.candidates.map(c => `${c.candidate === OTHER ? "None of these" : c.title} ${pct(c.p)}`).join(", "))))));
 }
 
-const isEditing = () => !!(document.activeElement?.matches("input, select") || document.querySelector(".uploading, .drawing, .zoom, details[open]"));
+const isEditing = () => !!(document.activeElement?.matches("input, select") || uploading || document.querySelector(".drawing, .zoom, details[open]"));
 function poll(update) {
   clearTimeout(timer);
   const mine = visit;
@@ -358,11 +448,13 @@ async function render() {
   try {
     config ??= await api("config");
     if (mine !== visit) return;
-    if (page === "photo") await photoView(id, bookId); else if (page === "books") await booksView(); else await photosView();
+    if (page === "photo") await photoView(id, bookId); else if (page === "books") await booksView();
+    else if (page === "added") await addedView(id.split(",")); else await photosView();
+    watchQueue();
     const samePage = shown[0] === page && shown[1] === id, newBook = bookId && shown[2] !== bookId;
     shown = [page, id, bookId];
     window.scrollTo(0, samePage ? scroll : 0);
-    if (newBook) document.querySelector("section")?.scrollIntoView({ block: "nearest" });
+    if (newBook) document.querySelector(".chosen")?.scrollIntoView({ block: "nearest" });
     if (outdated && mine === visit) reload();
   } catch (error) {
     // The app was updated while this page was open: load the new page instead of showing an error.

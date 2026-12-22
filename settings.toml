@@ -19,8 +19,10 @@ start_timeout_s = 120
 
 [find]
 # Look at the whole photo, then at overlapping squares this fraction of its long side.
-zooms = [1.0, 0.5, 0.33]
-min_score = 0.3
+zooms = [1.0, 0.7, 0.5, 0.33, 0.25]
+min_score = 0.1
+# A book seen faintly in several squares counts for more. This is the least combined score to keep.
+min_support = 0.3
 
 [read]
 image_long_side = 1024
