@@ -26,9 +26,9 @@ button.primary, .button.primary { background: var(--accent); border-color: var(-
 .photo { position: relative; line-height: 0; } .photo img { width: 100%; border-radius: 6px; }
 .photo svg { position: absolute; inset: 0; width: 100%; height: 100%; }
 .photo.drawing svg { cursor: crosshair; }
-.photo polygon { fill: transparent; stroke: #fff; stroke-width: 2; vector-effect: non-scaling-stroke; cursor: pointer; }
-.photo polygon.sure { stroke: #35e0ae; } .photo polygon.unsure { stroke: #ffc24b; }
-.photo polygon.on { stroke-width: 5; fill: rgb(255 255 255 / .18); } 
+.photo path { fill: transparent; stroke: #fff; stroke-width: 2; vector-effect: non-scaling-stroke; cursor: pointer; }
+.photo path.sure { stroke: #35e0ae; } .photo path.unsure { stroke: #ffc24b; }
+.photo path.on { stroke-width: 5; fill: rgb(255 255 255 / .18); } 
 h1, p, .candidate, ol.books { overflow-wrap: anywhere; }
 ol.books { list-style: none; padding: 0; margin: 0; }
 ol.books button { width: 100%; justify-content: space-between; gap: .8rem; text-align: left; border-width: 0 0 1px; border-radius: 0; background: none; }
@@ -70,3 +70,6 @@ details { margin: .8rem 0; } summary { cursor: pointer; min-height: 2rem; }
 .answer input { flex: none; width: 1.3rem; height: 1.3rem; min-height: 0; margin: 0; accent-color: var(--accent); }
 .answer:has(:checked) { background: color-mix(in srgb, var(--accent) 14%, var(--card)); box-shadow: inset 4px 0 var(--accent); font-weight: 600; }
 .answer .soft { font-weight: 400; }
+.answer img { width: 3.4rem; height: 2.6rem; object-fit: cover; border-radius: 4px; flex: none; }
+.kinds { display: flex; flex-wrap: wrap; gap: .2rem 1rem; padding: .2rem .9rem .5rem 3rem; } .kinds label { display: flex; gap: .4rem; align-items: center; min-height: 2.4rem; cursor: pointer; }
+.kinds input { min-height: 0; width: 1.1rem; height: 1.1rem; margin: 0; accent-color: var(--accent); }

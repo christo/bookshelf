@@ -56,10 +56,11 @@ const upload = file => { const form = new FormData(); form.append("file", file);
 const whenText = t => t.precision === "unknown" ? "Time unknown"
   : t.precision === "exact" ? t.taken_at.slice(0, 16).replace("T", " ") : t.taken_at;
 const whereText = l => l.place_name || (l.latitude == null ? "Place unknown" : `${l.latitude.toFixed(4)}, ${l.longitude.toFixed(4)}`);
-const SOURCES = { file: "saved in the photo file when it was taken", device: "from this device’s location",
-  upload: "assumed from when you uploaded it" };
-const sourceText = row => SOURCES[row.origin] ?? "entered by you";
-const nearText = l => l.latitude == null ? "" : `${l.latitude.toFixed(4)}, ${l.longitude.toFixed(4)}${l.accuracy_m ? `, within about ${Math.round(l.accuracy_m)} m` : ""}`;
+const SOURCES = { file: "from photo", device: "from device", upload: "from upload" };
+const sourceText = row => SOURCES[row.origin] ?? "by you";
+const metresText = m => m < 1000 ? `${Math.round(m)}m` : `${+(m / 1000).toFixed(1)}km`;
+const nearText = l => l.latitude == null ? "" : `${l.latitude.toFixed(4)}, ${l.longitude.toFixed(4)}${l.accuracy_m ? ` ~${metresText(l.accuracy_m)}` : ""}`;
+const pointText = l => `${nearText(l)}, ${sourceText(l)}`;
 const placeText = l => [l.place_name || "Not named", l.place_type !== "unknown" && !l.place_name.toLowerCase().includes(l.place_type) && l.place_type].filter(Boolean).join(" · ");
 const mapLink = l => el("a", { target: "_blank", rel: "noreferrer",
   href: `https://www.openstreetmap.org/?mlat=${l.latitude}&mlon=${l.longitude}#map=${MAP_ZOOM}/${l.latitude}/${l.longitude}` }, "Show on map");
@@ -156,6 +157,9 @@ function advice(photos) {
 }
 function placeQuestion(photos, places) {
   const unplaced = photos.filter(p => !p.location.place_name);
+  // Places nearby if any are known, or else the ones there are.
+  const near = unplaced.flatMap(p => p.nearby_places).sort((a, b) => a.metres - b.metres).filter((p, i, all) => all.findIndex(q => q.name === p.name) === i);
+  if (near.length) places = near;
   if (!unplaced.length || !places.length) return null;
   return el("div", { className: "row" }, el("span", {}, "Where is this?"), places.slice(0, PLACE_CHOICES).map(place => el("button", { onclick: attempt(async () => {
     for (const { id, location: l } of unplaced) await api(`photos/${id}/location`, { place_name: place.name, place_type: place.type,
@@ -254,10 +258,19 @@ async function placeForm(photo) {
       () => say("Location not available. You can leave it unknown."), { enableHighAccuracy: true }) }, "Use where I am now");
   lat.oninput = lon.oninput = () => { accuracy = samePoint() ? l.accuracy_m : null; source = "user"; };
   const clear = el("button", { type: "button", onclick: () => { name.value = lat.value = lon.value = ""; type.value = "unknown"; accuracy = null; source = "user"; } }, "Clear");
-  return el("form", { className: "row", autocomplete: "off", onsubmit: attempt(async () => {
+  const choices = found => found.map(p => el("button", { type: "button", onclick: () => { name.value = p.name; type.value = p.type; name.focus(); } },
+    p.metres == null ? p.name : `${p.name} · ${metresText(p.metres)}`));
+  const suggestions = el("div", { className: "row" }, photo.nearby_places.length ? el("span", { className: "soft" }, "Your places nearby:") : null, choices(photo.nearby_places));
+  const fromMap = l.latitude == null ? null : el("div", { className: "row" }, el("button", { type: "button", onclick: attempt(async e => {
+    const row = e.target.parentNode;
+    row.replaceChildren("Asking the map…");
+    try { const found = await api(`photos/${photo.id}/map-names`, {}); row.replaceChildren(el("span", { className: "soft" }, found.length ? "From the map:" : "The map has no names here."), ...choices(found)); }
+    catch (error) { row.replaceChildren(el("span", { className: "warn" }, error.message)); }
+  }) }, "Suggest names from the map"), el("span", { className: "soft" }, "Sends the saved coordinates to OpenStreetMap"));
+  return el("div", {}, suggestions, fromMap, el("form", { className: "row", autocomplete: "off", onsubmit: attempt(async () => {
     await api(`photos/${photo.id}/location`, { place_name: name.value, place_type: type.value, accuracy_m: accuracy, source,
       latitude: lat.value === "" ? null : +lat.value, longitude: lon.value === "" ? null : +lon.value });
-    await render(); }) }, name, el("datalist", { id: "places" }, places.map(p => el("option", { value: p.name }))), type, lat, lon, here, clear, el("button", {}, "Save place"));
+    await render(); }) }, name, el("datalist", { id: "places" }, places.map(p => el("option", { value: p.name }))), type, lat, lon, here, clear, el("button", {}, "Save place")));
 }
 
 // Every value a photo's time or place has had, newest first. Using an old one again adds an entry; nothing is removed.
@@ -272,7 +285,7 @@ function history(photo) {
   const times = list("Earlier times", photo.time_history, "time", t => [whenText(t), ...t.taken_at ? [sourceText(t)] : []],
     t => ({ precision: t.precision, taken_at: t.taken_at ?? "" }));
   const places = list("Earlier places", photo.location_history, "location",
-    l => [placeText(l), l.latitude == null ? "No coordinates" : `${nearText(l)} (${sourceText(l)})`],
+    l => [placeText(l), l.latitude == null ? "No coordinates" : pointText(l)],
     ({ place_name, place_type, latitude, longitude, accuracy_m }) => ({ place_name, place_type, latitude, longitude, accuracy_m }));
   return times || places ? el("details", { className: "editor" }, el("summary", { className: "button" }, "Edit history"), times, places) : null;
 }
@@ -292,9 +305,9 @@ async function photoView(id, bookId) {
   model.value = config.default_model;
   const run = (stages, sighting_id) => attempt(async () => { await api(`photos/${id}/run`, { model: model.value, stages, sighting_id }); await render(); });
   const overlay = svg("svg", { viewBox: `0 0 ${SCALE} ${SCALE}`, preserveAspectRatio: "none", "aria-hidden": "true" });
-  const drawOutlines = (books, busy) => overlay.replaceChildren(...books.map(b => {
+  const drawOutlines = (books, busy) => overlay.replaceChildren(...(book && !books.some(b => b.id === book.id) ? [...books, book] : books).map(b => {
     const sure = bookName(b, busy).p >= config.sure;
-    const rect = svg("polygon", { points: b.quad.map(p => p.join(",")).join(" "), class: `${sure ? "sure" : "unsure"} ${b.id === +bookId ? "on" : ""}` });
+    const rect = svg("path", { d: (b.shape ?? [b.quad]).map(ring => `M${ring.map(p => p.join(",")).join("L")}Z`).join(""), "fill-rule": "evenodd", class: `${sure ? "sure" : "unsure"} ${b.id === +bookId ? "on" : ""}` });
     rect.addEventListener("click", () => { location.hash = `#/photo/${id}/${b.id}`; });
     return rect;
   }));
@@ -306,8 +319,9 @@ async function photoView(id, bookId) {
     side.scrollIntoView({ block: "start" });
   };
   const readAgain = async sighting_id => { await api(`photos/${id}/run`, { model: model.value, stages: ["read", "identify"], sighting_id }); };
-  const addMissed = () => {
-    say("Tap roughly where the missing book is");
+  // Outline something not found: a missed book, or whatever is in front of the one being looked at.
+  const addMissed = behind => {
+    say(behind ? "Tap the middle of what is in front" : "Tap roughly where the missing book is");
     frame.classList.add("drawing"); frame.scrollIntoView({ block: "nearest" });
     overlay.addEventListener("click", e => {
       e.stopPropagation(); frame.classList.remove("drawing");
@@ -315,8 +329,10 @@ async function photoView(id, bookId) {
       const at = [(e.clientX - r.left) / r.width * SCALE, (e.clientY - r.top) / r.height * SCALE];
       edit(shapeLikeNeighbour(photo.books, ...at), async quad => {
         const added = await api(`photos/${id}/sightings`, { quad });
+        if (behind) await api(`sightings/${behind}/covered`, { sighting_id: added.id, covers: true });
         await readAgain(added.id);
-        location.hash = `#/photo/${id}/${added.id}`;
+        if (!behind) { location.hash = `#/photo/${id}/${added.id}`; return; }
+        await readAgain(behind); await render(); say("Cut out. Reading what still shows.");
       });
     }, { capture: true, once: true });
   };
@@ -324,10 +340,10 @@ async function photoView(id, bookId) {
   const editor = el("details", { className: "editor" }, el("summary", { className: "button" }, "Edit time and place"),
     el("h2", {}, "Time taken"), timeForm(photo), el("h2", {}, "Place"), await placeForm(photo),
     el("p", { className: "soft" }, "A rough name is fine, such as “Berlin bookshop”. The coordinates tell places with the same name apart."));
-  const status = el("div"), next = el("div"), count = el("h2"), list = el("ol", { className: "books" }), cut = el("details"), background = el("details");
+  const status = el("div"), next = el("div"), count = el("h2"), list = el("ol", { className: "books" }), cut = el("details"), background = el("details"), objects = el("details");
   const entries = (books, busy) => books.map(b => { const n = bookName(b, busy);
       return el("li", {}, el("button", { "aria-current": String(b.id === +bookId), onclick: () => { location.hash = `#/photo/${id}/${b.id}`; } },
-        el("span", {}, b.is_book < 0.5 && b.is_book != null ? `${b.answer === NOT_A_BOOK ? "Not" : "Probably not"} a book: ${n.title}` : n.title,
+        el("span", {}, b.is_book < 0.5 && b.is_book != null ? b.thing ? `${b.thing[0].toUpperCase()}${b.thing.slice(1)}` : `${b.answer === NOT_A_BOOK ? "Not" : "Probably not"} a book: ${n.title}` : n.title,
           el("div", { className: "soft" }, [n.detail, b.answer && "answered by you"].filter(Boolean).join(" · "))),
         el("span", { className: "pct" }, pct(n.p)))); });
   // Shops stock several of a title. Only at home does each copy matter.
@@ -347,11 +363,12 @@ async function photoView(id, bookId) {
     part.replaceChildren(el("summary", {}, summary), el("p", { className: "soft" }, `${why}, so left out. Correct one to include it.`),
       el("ol", { className: "books" }, entries(books, busy)));
   };
-  const showBooks = ({ books, partial, background: blurred }, busy) => {
+  const showBooks = ({ books, things, partial, background: blurred }, busy) => {
     count.textContent = `${plural(books.length, "book")} in this photo`;
     list.replaceChildren(...entries(onePerTitle(books), busy));
     leftOut(cut, partial, `${plural(partial.length, "piece")} cut off by the photo's edge`, "Usually books on another shelf", busy);
     leftOut(background, blurred, `${blurred.length} in the background`, "Not what this photo is of", busy);
+    leftOut(objects, things, `${plural(things.length, "thing")} that ${things.length === 1 ? "isn’t a book" : "aren’t books"}`, "Signs, posters and the like", busy);
     if (!frame.classList.contains("drawing")) drawOutlines(books, busy);
   };
   // While a job runs, update only the progress and results, so nothing being typed, drawn or chosen is lost.
@@ -366,14 +383,14 @@ async function photoView(id, bookId) {
     job?.error ? el("p", { className: "warn" }, `Processing stopped: ${job.error}. Press “Outline and read again” to retry.`) : null,
     el("div", { className: "split" },
       el("div", { className: "stick" }, frame, status),
-      el("div", {}, side, next, count, list, cut, background,
-        el("div", { className: "row" }, el("button", { onclick: addMissed }, "Add a missed book"), model,
+      el("div", {}, side, next, count, list, objects, cut, background,
+        el("div", { className: "row" }, el("button", { onclick: () => addMissed() }, "Add a missed book"), model,
           el("button", { disabled: busy, onclick: run(["find", "read", "identify"]), title: "Outlines and reads every book again. Your corrections are kept." }, "Outline and read again")),
         el("dl", { className: "facts" },
           el("dt", {}, "Taken"), el("dd", {}, whenText(photo.time), photo.time.taken_at ? el("div", { className: "soft" }, sourceText(photo.time)) : null),
           el("dt", {}, "Place"), el("dd", {}, photo.location.place_name ? placeText(photo.location) : photo.location.latitude == null ? "Unknown" : "Not named yet",
             photo.location.place_name ? el("div", { className: "soft" }, "named by you") : null,
-            photo.location.latitude == null ? null : el("div", { className: "soft" }, `${nearText(photo.location)} (${sourceText(photo.location)})`, el("div", {}, mapLink(photo.location))))),
+            photo.location.latitude == null ? null : el("div", { className: "soft" }, pointText(photo.location), el("div", {}, mapLink(photo.location))))),
         editor, history(photo))));
   if (book) {
     const at = photo.books.findIndex(b => b.id === book.id), go = step => { const next = photo.books[at + step]; return el("button", { disabled: !next, onclick: () => { location.hash = `#/photo/${id}/${next.id}`; } }, step < 0 ? "Previous book" : "Next book"); };
@@ -381,7 +398,7 @@ async function photoView(id, bookId) {
       await api(`sightings/${book.id}/outline`, { quad });
       await readAgain(book.id); await render(); say("Outline confirmed. Reading it again.");
     });
-    side.replaceChildren(el("div", { className: "row" }, go(-1), go(1)), bookPanel(book, { busy: busy || book.job?.active, adjust, again: attempt(async () => { await readAgain(book.id); await render(); }) }));
+    side.replaceChildren(el("div", { className: "row" }, go(-1), go(1)), bookPanel(book, { busy: busy || book.job?.active, adjust, addInFront: () => addMissed(book.id), again: attempt(async () => { await readAgain(book.id); await render(); }) }));
   }
   showBooks(photo, busy);
   showNext(photo);
@@ -405,7 +422,7 @@ function overlapPanel(photo) {
 
 const TRAIL = {
   outline: () => "outlined it", text: v => `read “${v.text || "nothing"}”${v.design ? ` (${v.design})` : ""}`,
-  isbn: v => `gave ISBN ${v.isbn}`, is_book: v => v.is_book === "yes" ? "called it a book" : "called it not a book", answer_cleared: () => "cleared the answer" };
+  isbn: v => `gave ISBN ${v.isbn}`, is_book: v => v.is_book === "yes" ? "called it a book" : "called it not a book", answer_cleared: () => "cleared the answer", covered_by: () => "said what is in front of it" };
 function trailItem(e) {
   const person = e.source.startsWith("user:");
   const what = TRAIL[e.type]?.(e.value) ?? `${e.polarity > 0 ? "support" : "reject"}${person ? "" : "s"} ${e.label ? `“${e.label}”` : "none of these"}${e.type === "edition" ? " (edition)" : ""}`;
@@ -413,7 +430,8 @@ function trailItem(e) {
     e.duration_s != null && `${e.duration_s}s`, e.crop_hash && `crop ${e.crop_hash.slice(0, 8)}`, localTime(e.created_at)];
   return el("li", {}, `${person ? "You" : e.model ?? e.source} ${what}`, el("div", { className: "soft" }, facts.filter(Boolean).join(" · ")));
 }
-function bookPanel(book, { busy, adjust, again }) {
+const THINGS = ["magazine", "poster", "photo", "sign", "bookend", "something else"];
+function bookPanel(book, { busy, adjust, again, addInFront }) {
   const vote = body => attempt(async () => { await api(`sightings/${book.id}/verdict`, { suggestion_visible: book.works.length > 1, ...body }); await render(); });
   // A filled dot is always the person's answer, and a percentage always how sure the app is. Buttons are only for actions.
   const answered = (id, body) => attempt(async () => {
@@ -430,7 +448,15 @@ function bookPanel(book, { busy, adjust, again }) {
     titles.map(c => option(c.candidate, c.title, c.detail, c.p, { kind: "work", work_id: +c.candidate })),
     option(OTHER, titles.length ? "A book, but none of these or I can’t tell" : "A book, but I can’t tell which", "", titles.length ? other?.p : null, { kind: "work", cannot_tell: true }),
     option(NOT_A_BOOK, "Not a book", "", null, { kind: "is_book", is_book: "no" }),
+    book.answer === NOT_A_BOOK ? el("div", { className: "kinds", role: "radiogroup", "aria-label": "What is it, then?" }, THINGS.map(thing => el("label", {},
+      el("input", { type: "radio", name: "thing", checked: book.thing === thing, onchange: answered("verdict", { kind: "is_book", is_book: "no", thing }) }), thing[0].toUpperCase() + thing.slice(1)))) : null,
     book.answer ? el("button", { type: "button", onclick: answered("clear", {}) }, "Clear my answer") : null);
+  const cover = other => el("label", { className: "answer" }, el("input", { type: "checkbox", checked: book.covers.includes(other.id), disabled: busy, onchange: attempt(async e => {
+    await api(`sightings/${book.id}/covered`, { sighting_id: other.id, covers: e.target.checked });
+    await again(); }) }), el("img", { src: `/api/sightings/${other.id}/crop`, alt: "", loading: "lazy" }), el("span", { className: "grow" }, other.thing ?? bookName(other).title));
+  const inFront = el("details", { className: "live", open: book.covers.length > 0 }, el("summary", {}, book.covers.length ? "Partly hidden" : "Is something in front of it?"),
+    el("p", { className: "soft" }, "Outline the whole book as if nothing hid it, then tick what is in front. That part is cut out."),
+    book.touching.map(cover), el("button", { type: "button", disabled: busy, onclick: addInFront }, "Outline something else in front"));
   const results = el("div");
   const title = el("input", { placeholder: "Title", "aria-label": "Title", required: true, value: book.read?.title ?? "" });
   const author = el("input", { placeholder: "Author", "aria-label": "Author", value: book.read?.author ?? "" });
@@ -449,7 +475,7 @@ function bookPanel(book, { busy, adjust, again }) {
   return el("section", {}, el("h1", {}, bookName(book).title),
     book.also_in.length ? el("p", { className: "soft" }, `Also in ${book.also_in.map(p => `photo ${p}`).join(", ")}. `,
       book.better ? el("a", { href: `#/photo/${book.better.photo_id}/${book.better.sighting_id}` }, `See it in photo ${book.better.photo_id}, where it is clearer`) : null) : null,
-    el("img", { className: "crop", src: `/api/sightings/${book.id}/crop?${book.quad.flat()}`, alt: "Crop of this book" }),
+    el("img", { className: "crop", src: `/api/sightings/${book.id}/crop?${[...book.quad.flat(), ...book.covers]}`, alt: "Crop of this book" }),
     book.read ? el("p", { className: "soft" }, `Reads: ${book.read.text || "nothing legible"}`) : null,
     book.job?.active ? el("div", { className: "row" }, el("span", { className: "spinner", "aria-hidden": "true" }), jobText(book.job)) : null,
     book.errors.length ? el("p", { className: "warn" }, `Last problem: ${book.errors.at(-1).error}`) : null,
@@ -459,13 +485,13 @@ function bookPanel(book, { busy, adjust, again }) {
     el("details", {}, el("summary", {}, "Add ISBN or barcode"),
       el("form", { className: "row", onsubmit: attempt(async () => scanned(await api(`sightings/${book.id}/isbn`, { isbn: isbn.value }))) }, isbn, el("button", {}, "Save ISBN")),
       filePicker("Photograph barcode", async e => scanned(await api(`sightings/${book.id}/barcode`, upload(e.target.files[0]))), { capture: "environment" })),
-    el("div", { className: "row" }, el("button", { onclick: adjust }, "Adjust outline"), el("button", { disabled: busy, onclick: again }, "Read again")),
+    el("div", { className: "row" }, el("button", { onclick: adjust }, "Adjust outline"), el("button", { disabled: busy, onclick: again }, "Read again")), inFront,
     el("details", {}, el("summary", {}, `Why? ${book.trail.length} pieces of evidence`), el("ol", { className: "trail" }, book.trail.map(trailItem)),
       el("h2", {}, "How the belief changed"), el("ol", { className: "trail" }, book.history.map(h =>
         el("li", {}, h.candidates.map(c => `${c.candidate === OTHER ? "None of these" : c.title} ${pct(c.p)}`).join(", "))))));
 }
 
-const isEditing = () => !!(document.activeElement?.matches("input:not([type=radio]), select") || uploading || document.querySelector(".drawing, .zoom, details[open]"));
+const isEditing = () => !!(document.activeElement?.matches("input:not([type=radio], [type=checkbox]), select") || uploading || document.querySelector(".drawing, .zoom, details[open]:not(.live)"));
 function poll(update) {
   clearTimeout(timer);
   const mine = visit;

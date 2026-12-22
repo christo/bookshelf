@@ -36,6 +36,7 @@ from bookshelf.outline import (
     reading_order,
     straighten,
     tiles,
+    visible,
     whole_books,
 )
 from bookshelf.pipeline import OUT_OF_FOCUS, Job, add_evidence
@@ -755,3 +756,58 @@ def test_unsure_books_are_looked_up_again_when_matching_improves(client, photo, 
     assert pipeline.remaining_stages(photo["id"]) == []  # already sure
     monkeypatch.setattr(pipeline, "unsure", lambda sighting_id: True)
     assert pipeline.remaining_stages(photo["id"]) == ["identify"]
+
+
+def test_a_book_behind_others_keeps_only_its_visible_shape():
+    whole = box(100, 100, 300, 300)
+    corner, = visible(whole, [box(200, 200, 400, 400)])
+    assert len(corner) == 6  # an L
+    assert len(visible(whole, [box(150, 150, 200, 200)])) == 2  # a hole in the middle
+    assert len(visible(whole, [box(180, 0, 220, 400)])) == 2  # split in two
+
+
+def test_what_is_in_front_is_blanked_and_earlier_readings_no_longer_count(client, monkeypatch):
+    monkeypatch.setattr(FakeOutliner, "quads", [box(100, 0, 600, 1000), box(500, 0, 900, 1000), box(910, 0, 1000, 1000)])
+    photo = finished(client, client.post("/api/photos", files={"file": png("white")}).json()["id"])
+    back, front, _ = (b["id"] for b in photo["books"])
+    def shown():
+        return np.asarray(Image.open(io.BytesIO(client.get(f"/api/sightings/{back}/crop").content)).convert("L"))
+    assert [t["id"] for t in client.get(f"/api/sightings/{back}").json()["touching"]] == [front] and shown().min() > 250
+    url = f"/api/sightings/{back}/covered"
+    after = client.post(url, json={"sighting_id": front, "covers": True}).json()
+    assert after["covers"] == [front] and len(after["shape"]) == 1 and shown()[:, -5].max() < 140 < 250 < shown()[:, 5].min()
+    belief.revise(client.con, back)
+    assert [c["candidate"] for c in belief.current(client.con, back, "work")] == [belief.OTHER]
+    assert client.post(f"/api/sightings/{front}/covered", json={"sighting_id": back, "covers": True}).json()["covers"] == [back]
+    assert client.get(f"/api/sightings/{back}").json()["covers"] == []  # two things cannot each be in front of the other
+    assert client.post(url, json={"sighting_id": back, "covers": True}).status_code == 400
+
+
+def test_things_that_are_not_books_are_listed_apart(client, photo):
+    sign = photo["books"][0]
+    said = verdict(client, sign, kind="is_book", is_book="no", thing="sign")
+    assert (said["answer"], said["thing"]) == (belief.NOT_A_BOOK, "sign")
+    after = client.get(f"/api/photos/{photo['id']}").json()
+    assert [t["id"] for t in after["things"]] == [sign["id"]] and after["book_count"] == len(after["books"]) == 1
+
+
+def test_place_names_are_suggested_from_nearby_photos_and_from_the_map_only_when_asked(client):
+    ids = [client.post("/api/photos", files={"file": png(c)}).json()["id"] for c in ("red", "blue", "green")]
+    def place(photo_id, latitude, **named):
+        client.post(f"/api/photos/{photo_id}/location", json={"latitude": latitude, "longitude": 0, "accuracy_m": 20} | named)
+    asked = []
+    def reply(request):
+        asked.append(request.url.host)
+        shops = {"[shop=books]": [{"lat": "51.502", "lon": "0", "name": "Far Books"}],
+                 "[amenity=library]": [{"lat": "51.5011", "lon": "0", "name": "Near Library"}, {"lat": "51.5", "lon": "0", "name": ""}]}
+        return httpx.Response(200, json={"address": {"suburb": "Riverside", "city": "Town"}} if request.url.path == "/reverse"
+                              else shops.get(request.url.params["q"], []))
+    client.app.state.map_names.service.client = httpx.Client(base_url="http://map/", transport=httpx.MockTransport(reply))
+    place(ids[0], 51.5, place_name="Corner Shop", place_type="bookshop")
+    place(ids[1], 52.5, place_name="Elsewhere", place_type="home")
+    place(ids[2], 51.501)
+    near, = client.get(f"/api/photos/{ids[2]}").json()["nearby_places"]
+    assert (near["name"], near["type"], near["metres"]) == ("Corner Shop", "bookshop", 111) and not asked
+    found = client.post(f"/api/photos/{ids[2]}/map-names").json()
+    assert [(p["name"], p["type"]) for p in found] == [("Near Library", "public library"), ("Far Books", "bookshop"), ("Riverside", "unknown")]
+    assert asked

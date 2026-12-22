@@ -16,6 +16,7 @@ FINDER, TRACER = "rf-detr", "sam2.1"
 NAME = f"{FINDER}+{TRACER}"
 METHOD = "trace-then-choose-2"  # change when better outlines are worth redoing old photos for
 BOOK_CLASS = 84
+CANVAS, RING_TOLERANCE, MIN_RING_AREA = 1000, 2, 20  # on the 0-1000 scale outlines use
 # Measuring blur. Sizes are in pixels of a copy this long.
 BLUR_LONG_SIDE = 1400
 NOISE_BLUR, REBLUR = 1.0, 2.0
@@ -51,6 +52,17 @@ def overlap(a, b) -> float:
     """Shared area as a fraction of the combined area."""
     shared = shared_area(a, b)
     return shared / max(area(a) + area(b) - shared, 1e-9)
+
+
+def visible(quad, covers: list) -> list[list[list[int]]]:
+    """What shows of an outline behind others: the rings of its shape, whose holes are rings too."""
+    mask = np.zeros((CANVAS + 1, CANVAS + 1), np.uint8)
+    cv2.fillConvexPoly(mask, np.int32(np.round(quad)), 1)
+    for cover in covers:
+        cv2.fillConvexPoly(mask, np.int32(np.round(cover)), 0)
+    rings = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)[0]
+    simple = (cv2.approxPolyDP(ring, RING_TOLERANCE, True)[:, 0].tolist() for ring in rings if cv2.contourArea(ring) >= MIN_RING_AREA)
+    return [ring for ring in simple if len(ring) >= 3]
 
 
 def in_order(quad) -> list[list[float]]:

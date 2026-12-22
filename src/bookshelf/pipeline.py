@@ -31,6 +31,7 @@ from .outline import NAME, Outliner, area, blurs, in_order, overlap, straighten
 
 STAGES = ("find", "match", "read", "identify")
 SAME_SHELF = "same_shelf"
+HIDDEN_COLOUR = (128, 128, 128)
 MAX_COMPARED = 200  # photos to compare a new one with, latest first
 SAME_OUTLINE_OVERLAP = 0.35
 BOOKS_BETWEEN_PAUSES = 8
@@ -81,6 +82,14 @@ def outline_of(con: db.Database, sighting_id: int, before: str = "9999") -> list
         return value["quad"]
     x1, y1, x2, y2 = value["box"]  # how outlines were stored before they could lean
     return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+
+
+def covers_of(con: db.Database, sighting_id: int) -> list[int]:
+    """What a person has said is in front of this book. The latest word on each counts."""
+    latest = {json.loads(r["value"])["sighting_id"]: r["polarity"] for r in con.execute(
+        "SELECT value, polarity FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND type = ? ORDER BY id",
+        (sighting_id, belief.COVERED_BY))}
+    return [s for s, polarity in latest.items() if polarity > 0]
 
 
 def all_sightings(con: db.Database, photo_id: int) -> list[int]:
@@ -286,7 +295,9 @@ class Pipeline:
         if not model or model == self.settings["default_model"] or not self.runner.available(model):
             return []
         tried = {r["sighting_id"] for r in self.con.execute(
-            "SELECT DISTINCT sighting_id FROM model_run WHERE photo_id = ? AND stage = 'identify' AND model = ?", (photo_id, model))}
+            "SELECT DISTINCT sighting_id FROM model_run r WHERE photo_id = ? AND stage = 'identify' AND model = ? AND NOT EXISTS (SELECT 1 "
+            "FROM evidence WHERE subject_type = 'sighting' AND subject_id = r.sighting_id AND model_run_id IS NULL AND "
+            "type IN ('outline', ?) AND created_at > r.created_at)", (photo_id, model, belief.COVERED_BY))}
         return [s for s in sightings_of(self.con, photo_id) if s not in tried and self.unsure(s)]
 
     def remaining_stages(self, photo_id: int) -> list[str]:
@@ -409,9 +420,14 @@ class Pipeline:
                       source=f"model:{overlaps.NAME}", model_run_id=run, created_at=db.now())
 
     def crop(self, image, sighting_id: int) -> bytes:
-        """The book cut out along its outline and straightened."""
+        """The book cut out along its outline and straightened, with anything in front of it blanked."""
         scale = np.array([image.width, image.height]) / photos.OUTLINE_SCALE
-        cut = straighten(np.asarray(image), np.array(outline_of(self.con, sighting_id)) * scale, CROP_MARGIN)
+        pixels, covers = np.asarray(image), covers_of(self.con, sighting_id)
+        if covers:
+            pixels = pixels.copy()
+        for cover in covers:
+            cv2.fillConvexPoly(pixels, np.int32(np.array(outline_of(self.con, cover)) * scale), HIDDEN_COLOUR)
+        cut = straighten(pixels, np.array(outline_of(self.con, sighting_id)) * scale, CROP_MARGIN)
         return photos.jpeg(Image.fromarray(cut), self.settings["read"]["image_long_side"])
 
     def read(self, image, photo_id: int, sighting_id: int, model: str) -> None:

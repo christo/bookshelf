@@ -23,7 +23,7 @@ from . import belief, db, photos
 from .copies import Copies, Seen, top_work
 from .history import Sites, save_place, versions
 from .openlibrary import AS_READ, save_edition, save_work, valid_isbn
-from .outline import reading_order
+from .outline import area, reading_order, shared_area, visible
 from .pipeline import (
     SAME_SHELF,
     STAGES,
@@ -31,12 +31,15 @@ from .pipeline import (
     Pipeline,
     add_evidence,
     add_sighting,
+    covers_of,
     last_read,
+    latest_sightings,
     outline_of,
     sightings_of,
     split_sightings,
     usable,
 )
+from .places import MapNames, known_nearby
 from .work import BACKGROUND, URGENT, Worker
 
 DATABASE = "bookshelf.sqlite"
@@ -50,6 +53,7 @@ APP_HEADER = "x-bookshelf"
 VERSION_HEADER = "X-Bookshelf-Version"
 OUTDATED_PAGE = "Bookshelf has been updated. Please reload this page in your browser."
 BARCODE_SCORE = 0.97
+MIN_COVERED = 0.03  # neighbours whose outlines only graze are not in front
 HOME = "home"
 TIME_PATTERNS = {
     "exact": r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?(\.\d+)?([+-]\d\d:\d\d|Z)?",
@@ -93,7 +97,13 @@ class Verdict(BaseModel):
     authors: str = Field("", max_length=500)
     cannot_tell: bool = False
     is_book: Literal["yes", "no"] = "yes"
+    thing: Literal["magazine", "poster", "photo", "sign", "bookend", "something else"] | None = None
     suggestion_visible: bool = True
+
+
+class Cover(BaseModel):
+    sighting_id: int
+    covers: bool
 
 
 class Isbn(BaseModel):
@@ -112,6 +122,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     db.initialise(con, settings["operator"])
     belief.ensure_weight(con, db.OPERATOR, belief.OPERATOR_WEIGHT)
     pipeline = Pipeline(con, settings, root)
+    map_names = MapNames(con, settings["map"], settings["lookup"]["user_agent"])
     worker = Worker()
     jobs: dict[int, Job] = {}
     book_jobs: dict[int, Job] = {}
@@ -134,7 +145,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         pipeline.stop()
 
     app = FastAPI(title="Bookshelf", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.state.pipeline = pipeline
+    app.state.pipeline, app.state.map_names = pipeline, map_names
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -203,7 +214,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
                 done()
 
         def done(error=None):
-            if queue is jobs and not error and not worker.stopped:
+            if queue is not second_looks and not error and not worker.stopped:
                 look_again(photo_id)
             job.finish(error)
 
@@ -233,7 +244,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
             where["place_type"] = need("place", where["place_id"])["type"]  # may have been changed from another photo
         return dict(photo) | {
             "time": taken, "location": where,
-            "book_count": len(sightings_of(con, photo["id"])),
+            "book_count": sum(not not_a_book(s) for s in sightings_of(con, photo["id"])),
             "overlaps": [{"photo_id": p, "books": n} for p, n in seen.overlapping(photo["id"]).items()], "job": describe_job(jobs, photo["id"])}
 
     def named(candidates: list[dict], table: str) -> list[dict]:
@@ -247,6 +258,16 @@ def create_app(settings: dict, root: Path) -> FastAPI:
                     c["detail"] = " · ".join(filter(None, [c["detail"], "as read, not in the catalogue"]))
         return candidates
 
+    def shape_of(sighting_id: int) -> dict:
+        covers = covers_of(con, sighting_id)
+        return {"covers": covers, "shape": visible(outline_of(con, sighting_id), [outline_of(con, c) for c in covers]) if covers else None}
+
+    def touching(photo_id: int, sighting_id: int) -> list[int]:
+        """Other outlines that share a noticeable part of this one, so may be in front of it."""
+        mine = outline_of(con, sighting_id)
+        return [s for s in latest_sightings(con, photo_id)
+                if s != sighting_id and shared_area(outline_of(con, s), mine) >= MIN_COVERED * area(mine)]
+
     def not_a_book(sighting_id: int) -> bool:
         return next((c["p"] for c in belief.current(con, sighting_id, "is_book") if c["candidate"] == belief.NO), 0) > 0.5
 
@@ -254,6 +275,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         read = last_read(con, sighting_id)
         return {"id": sighting_id, "quad": outline_of(con, sighting_id),
                 "job": describe_job(book_jobs, sighting_id), "answer": belief.answer(con, sighting_id),
+                "thing": belief.thing(con, sighting_id), **shape_of(sighting_id),
                 "read": read[1] if read else None,
                 "is_book": next((c["p"] for c in belief.current(con, sighting_id, "is_book")
                                  if c["candidate"] == belief.YES), None),
@@ -362,7 +384,9 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         photo = describe_photo(need("photo", photo_id), seen)
         books, cut, background = (reading_order([describe_in_photo(photo_id, s, seen) for s in part]) for part in split_sightings(con, photo_id))
         return photo | {
-            "books": books, "partial": cut, "background": background, "cut_sides": seen.cut_sides(photo_id),
+            "nearby_places": known_nearby(con, photo["location"]),
+            "books": [b for b in books if not not_a_book(b["id"])], "things": [b for b in books if not_a_book(b["id"])],
+            "partial": cut, "background": background, "cut_sides": seen.cut_sides(photo_id),
             "time_history": versions(con, "photo_time", photo_id),
             "location_history": versions(con, "photo_location", photo_id)}
 
@@ -399,6 +423,18 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         db.insert(con, "photo_location", photo_id=photo_id, **value, created_at=db.now(),
                   source=db.OPERATOR if edit.source == "user" else "device")
         return {"ok": True}
+
+    @app.post("/api/photos/{photo_id}/map-names")
+    def map_names_near(photo_id: int):
+        """A POST because it sends the coordinates elsewhere: only this app's own page may ask."""
+        need("photo", photo_id)
+        location = versions(con, "photo_location", photo_id)[-1]
+        if location["latitude"] is None:
+            raise HTTPException(httpx.codes.BAD_REQUEST, "This photo has no coordinates")
+        try:
+            return map_names.near(location)
+        except (httpx.HTTPError, RuntimeError):
+            raise HTTPException(httpx.codes.BAD_GATEWAY, "The map did not answer. Try again later.") from None
 
     @app.get("/api/places")
     def places():
@@ -455,6 +491,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         errors = rows("SELECT stage, model, error, created_at FROM model_run WHERE sighting_id = ? AND error IS NOT NULL",
                       sighting_id)
         return describe_in_photo(sighting["photo_id"], sighting_id, copies.current()) | {
+            "touching": [describe_sighting(s) for s in touching(sighting["photo_id"], sighting_id)],
             "photo_id": sighting["photo_id"], "trail": trail, "history": history, "errors": errors}
 
     @app.get("/api/sightings/{sighting_id}/crop")
@@ -476,7 +513,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     def verdict(sighting_id: int, v: Verdict):
         need("sighting", sighting_id)
         if v.kind == "is_book":
-            value = {"is_book": v.is_book}
+            value = {"is_book": v.is_book} | ({"thing": v.thing} if v.thing and v.is_book == belief.NO else {})
         elif v.cannot_tell:
             value = {belief.OTHER: True}
         elif v.work_id:
@@ -494,6 +531,18 @@ def create_app(settings: dict, root: Path) -> FastAPI:
         if v.kind == "work" and v.polarity > 0 and not_a_book(sighting_id):
             add_evidence(con, sighting_id, "is_book", {"is_book": belief.YES}, db.OPERATOR, raw_score=1.0, method="by eye")
         belief.revise(con, sighting_id)
+        return describe_sighting(sighting_id)
+
+    @app.post("/api/sightings/{sighting_id}/covered")
+    def covered(sighting_id: int, cover: Cover):
+        """Say that something else outlined in the photo is, or is not, in front of this book."""
+        if need("sighting", sighting_id)["photo_id"] != need("sighting", cover.sighting_id)["photo_id"] or sighting_id == cover.sighting_id:
+            raise HTTPException(httpx.codes.BAD_REQUEST, "Choose something else in the same photo")
+        behind = covers_of(con, cover.sighting_id)
+        if cover.covers and sighting_id in behind:
+            add_evidence(con, cover.sighting_id, belief.COVERED_BY, {"sighting_id": sighting_id}, db.OPERATOR, polarity=-1, method="by eye")
+        add_evidence(con, sighting_id, belief.COVERED_BY, {"sighting_id": cover.sighting_id}, db.OPERATOR,
+                     polarity=1 if cover.covers else -1, method="by eye")
         return describe_sighting(sighting_id)
 
     @app.post("/api/sightings/{sighting_id}/clear")

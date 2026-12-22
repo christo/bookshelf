@@ -6,12 +6,14 @@ The milestones are in [SPEC.md](SPEC.md). This list is for smaller things found 
 
 - [/] Face-out covers: many are read correctly but not matched in the catalogue, which caps their confidence
 - [/] An author's name is sometimes taken as the title
-- [ ] Sharp things that only look like books are still listed on the photo page as "Probably not a book"
+- [/] Sharp things that only look like books are still listed on the photo page as "Probably not a book"
+- [ ] Find by itself what is in front of a partly hidden book, instead of asking
 
 ## Later
 
 - [ ] With no author read, a common title can match someone else's book
 - [ ] Google Books: add a key, check with real replies, then look up unmatched books again
+- [ ] Google Books: also cross-check titles Open Library already matched, as a second opinion
 - [ ] Missed links between photos of one shelf that overlap only a little
 - [ ] Look-alike thin spines are sometimes paired with the book next door in overlapping photos
 - [ ] Two thin books are sometimes outlined as one

@@ -39,6 +39,12 @@ min_interval_s = 1.0
 parallel = 6
 max_candidates = 5
 
+[map]
+# Suggests place names. Sends a photo's coordinates to OpenStreetMap, only when someone taps the button for it.
+enabled = true
+url = "https://nominatim.openstreetmap.org/"
+min_interval_s = 1.0
+
 [google_books]
 # Asked only about books Open Library lacks, and only if a key is set. Put your key in settings.local.toml, never here.
 url = "https://www.googleapis.com/books/v1/"

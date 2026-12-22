@@ -46,6 +46,8 @@ Do not use `tailscale funnel`: that is public, and the app has no login. Undo wi
 
 Text read from spines, and ISBNs, go to Open Library. Photos never do. Turn lookups off in `settings.toml`.
 
+A photo's coordinates go to OpenStreetMap only when you tap “Suggest names from the map” or “Show on map”.
+
 Google Books can fill gaps in Open Library. It is off until you add an API key to `settings.local.toml`, which git
 ignores. It then also receives text and ISBNs that Open Library could not match:
 
@@ -63,6 +65,7 @@ api_key = "..."
 | `src/bookshelf/overlaps.py` | lines up photos of the same shelf |
 | `src/bookshelf/copies.py` | decides which books in different photos are the same copy |
 | `src/bookshelf/history.py` | keeps every time and place a photo has had, and where each came from |
+| `src/bookshelf/places.py` | suggests place names |
 | `src/bookshelf/work.py` | lets new photos go ahead of background work |
 | `data/originals` | photos as uploaded, stored by hash |
 | `data/bookshelf.sqlite` | everything else; evidence is append-only |

@@ -29,6 +29,7 @@ OPERATOR_WEIGHT = 2.5
 OTHER = "other"
 YES, NO = "yes", "no"
 ANY_TYPE = "*"
+COVERED_BY = "covered_by"  # evidence that something is in front of a book, hiding part of it
 CLEARED = "answer_cleared"  # evidence that a person took back everything they had said about a book
 NOT_A_BOOK = "not_a_book"
 BOOK_PRIOR_SCORE = 2.0
@@ -92,12 +93,14 @@ def _combine(rows: list[sqlite3.Row], weights: dict[str, float], base: dict[str,
 
 
 def _rows(con, sighting_id: int, evidence_type: str) -> list[sqlite3.Row]:
+    """Leaves out what a person took back, and what models made of the book before a person changed what they see of it."""
     key = {"work": "$.work_id", "edition": "$.edition_id", "is_book": "$.is_book"}[evidence_type]
     return con.execute(
         "SELECT *, CAST(COALESCE(json_extract(value, ?), ?) AS TEXT) AS candidate FROM evidence "
-        "WHERE subject_type = 'sighting' AND subject_id = ? AND type = ? AND (model_run_id IS NOT NULL OR id > COALESCE("
-        "(SELECT MAX(id) FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND type = ?), 0)) ORDER BY id",
-        (key, OTHER, sighting_id, evidence_type, sighting_id, CLEARED),
+        "WHERE subject_type = 'sighting' AND subject_id = ? AND type = ? AND id > COALESCE((SELECT MAX(c.id) "
+        "FROM evidence c WHERE c.subject_type = 'sighting' AND c.subject_id = evidence.subject_id AND c.model_run_id IS NULL AND "
+        "((evidence.model_run_id IS NULL AND c.type = ?) OR (evidence.model_run_id IS NOT NULL AND c.type IN ('outline', ?)))), 0) "
+        "ORDER BY id", (key, OTHER, sighting_id, evidence_type, CLEARED, COVERED_BY),
     ).fetchall()
 
 
@@ -113,6 +116,12 @@ def answer(con: db.Database, sighting_id: int) -> str | None:
         elif current == r["candidate"]:
             current = None
     return current
+
+
+def thing(con: db.Database, sighting_id: int) -> str | None:
+    """What kind of thing a person said this is, if not a book."""
+    said = [r for r in _rows(con, sighting_id, "is_book") if r["model_run_id"] is None and r["candidate"] == NO]
+    return json.loads(said[-1]["value"]).get("thing") if said else None
 
 
 def revise(con: db.Database, sighting_id: int) -> None:

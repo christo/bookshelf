@@ -79,7 +79,7 @@ export function outlineEditor({ el, svg, photo, quad, others, onconfirm, oncance
   const undoButton = el("button", { type: "button", disabled: true, onclick: () => { corners = undo.pop(); paint(); settle(); } }, "Undo");
   new ResizeObserver(() => show(bestView())).observe(frame);
   return el("div", { className: "editor-box" }, frame,
-    el("p", { className: "soft" }, "Drag the round handles to the book’s corners, or drag inside the outline to move it. The view zooms to fit."),
+    el("p", { className: "soft" }, "Drag the round handles to the corners, or drag inside the outline to move it. If something hides part of a book, outline the whole book anyway: you can cut out what is in front afterwards."),
     el("div", { className: "row" }, el("button", { type: "button", className: "primary", onclick: () => onconfirm(corners) }, "Confirm outline"), undoButton,
       el("button", { type: "button", onclick: oncancel }, "Cancel")));
 }
