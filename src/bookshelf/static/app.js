@@ -1,0 +1,263 @@
+const OTHER = "other", SURE = 0.8, POLL_MS = 1500, NOTICE_MS = 5000, SCALE = 1000, MIN_DRAG = 5;
+const view = document.getElementById("view"), notice = document.getElementById("notice");
+const pct = p => p == null ? "" : p > 0.99 ? ">99%" : p < 0.01 ? "<1%" : `${Math.round(p * 100)}%`;
+let config, timer, noticeTimer, visit = 0, shown = [];
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (key in node && key !== "list") node[key] = value;
+    else node.setAttribute(key, value);
+  }
+  node.append(...children.flat().filter(c => c != null));
+  return node;
+}
+const fill = (node, ...children) => node.replaceChildren(...children.flat().filter(c => c != null));
+const localTime = iso => new Date(iso).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+function svg(tag, attributes) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attributes)) node.setAttribute(k, v);
+  return node;
+}
+function say(text) {
+  notice.textContent = text;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { notice.textContent = ""; }, NOTICE_MS);
+}
+async function api(path, body) {
+  const form = body instanceof FormData;
+  const response = await fetch(`/api/${path}`, body === undefined ? {} : {
+    method: "POST", body: form ? body : JSON.stringify(body),
+    headers: { "X-Bookshelf": "1", ...(form ? {} : { "Content-Type": "application/json" }) } });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : `Request failed (${response.status})`);
+  return data;
+}
+const attempt = action => async event => {
+  event?.preventDefault?.();
+  try { await action(event); } catch (error) { say(error.message); }
+};
+const filePicker = (label, onchange, props = {}, className = "button") =>
+  el("label", { className }, label, el("input", { type: "file", accept: "image/*", ...props, onchange: attempt(onchange) }));
+const upload = file => { const form = new FormData(); form.append("file", file); return form; };
+
+const whenText = t => t.precision === "unknown" ? "Time unknown"
+  : t.precision === "exact" ? t.taken_at.slice(0, 16).replace("T", " ") : t.taken_at;
+const whereText = l => l.place_name || (l.latitude == null ? "Place unknown" : `${l.latitude.toFixed(4)}, ${l.longitude.toFixed(4)}`);
+function bookName(book) {
+  const best = book.works[0];
+  if (best && best.candidate !== OTHER) return { title: best.title, detail: best.detail, p: best.p };
+  const text = book.read?.title || book.read?.text;
+  return { title: text ? `Unknown: “${text}”` : "Unknown book", detail: "", p: null };
+}
+
+async function photosView() {
+  const photos = await api("photos");
+  const add = async event => {
+    const files = [...event.target.files];
+    for (const [i, file] of files.entries()) {
+      say(`Uploading ${i + 1} of ${files.length}`);
+      const result = await api("photos", upload(file));
+      if (result.duplicate) say("That photo is already here");
+      if (files.length === 1) { location.hash = `#/photo/${result.id}`; return; }
+    }
+    await render();
+  };
+  fill(view, el("h1", {}, "Photos"),
+    el("div", { className: "row" }, filePicker("Add photos", add, { multiple: true }, "button primary"),
+      filePicker("Take photo", add, { capture: "environment" })),
+    config.lookup ? el("p", { className: "soft" }, "Photos stay on the laptop. Text read from spines is sent to Open Library to look up titles.") : null,
+    photos.length ? el("div", { className: "grid" }, photos.map(p => el("a", { className: "card", href: `#/photo/${p.id}` },
+      el("img", { src: `/api/images/${p.id}?thumb=true`, alt: `Photo ${p.id}`, loading: "lazy" }),
+      el("div", {}, el("strong", {}, p.job?.active ? p.job.message : `${p.book_count} books`),
+        el("div", { className: "soft" }, `${whenText(p.time)} · ${whereText(p.location)}`)))))
+      : el("p", {}, "No photos yet. Add one of a shelf, a stack or a single book."));
+  if (photos.some(p => p.job?.active)) poll();
+}
+
+async function booksView() {
+  const photos = await Promise.all((await api("photos")).map(p => api(`photos/${p.id}`)));
+  const list = photos.flatMap(p => p.books.filter(b => b.is_book == null || b.is_book >= 0.5).map(b => ({ p, b, n: bookName(b) })));
+  const items = el("ol", { className: "books" });
+  const show = filter => items.replaceChildren(...list.filter(x => `${x.n.title} ${x.n.detail}`.toLowerCase().includes(filter.toLowerCase()))
+    .map(({ p, b, n }) => el("li", {}, el("button", { onclick: () => { location.hash = `#/photo/${p.id}/${b.id}`; } },
+      el("span", {}, n.title, el("div", { className: "soft" }, [n.detail, whereText(p.location), whenText(p.time)].filter(Boolean).join(" · "))),
+      el("span", { className: "pct" }, pct(n.p))))));
+  fill(view, el("h1", {}, `${list.length} books seen`),
+    el("p", { className: "soft" }, "One entry per spine per photo. The same book in two photos is listed twice until photo matching is built."),
+    el("input", { type: "search", placeholder: "Filter by title or author", "aria-label": "Filter books", oninput: e => show(e.target.value) }), items);
+  show("");
+}
+
+function timeForm(photo) {
+  const types = { exact: "datetime-local", day: "date", month: "month", year: "number", unknown: "hidden" };
+  const precision = el("select", { "aria-label": "Time precision" }, Object.keys(types).map(k => el("option", { value: k }, k)));
+  const value = el("input", { "aria-label": "Time taken" });
+  const sync = () => { value.type = types[precision.value]; value.hidden = precision.value === "unknown"; };
+  precision.value = photo.time.precision; sync();
+  value.value = photo.time.precision === "exact" ? photo.time.taken_at.slice(0, 16) : photo.time.taken_at || "";
+  precision.onchange = () => { value.value = ""; sync(); };
+  return el("form", { className: "row", onsubmit: attempt(async () => {
+    await api(`photos/${photo.id}/time`, { precision: precision.value, taken_at: precision.value === "unknown" ? "" : value.value });
+    await render(); }) }, precision, value, el("button", {}, "Save time"));
+}
+async function placeForm(photo) {
+  const l = photo.location, places = await api("places");
+  const name = el("input", { placeholder: "Place name", "aria-label": "Place name", list: "places", value: l.place_name });
+  const type = el("select", { "aria-label": "Place type" }, ["unknown", "home", "street library", "bookshop", "public library"].map(t => el("option", { value: t }, t)));
+  type.value = l.place_type;
+  name.onchange = () => { type.value = places.find(p => p.name === name.value)?.type ?? type.value; };
+  const number = (label, value) => el("input", { type: "number", step: "any", placeholder: label, "aria-label": label, value: value ?? "" });
+  const lat = number("Latitude", l.latitude), lon = number("Longitude", l.longitude);
+  let accuracy = l.accuracy_m, source = "user";
+  const here = el("button", { type: "button", onclick: () => navigator.geolocation
+    ? navigator.geolocation.getCurrentPosition(({ coords }) => { lat.value = coords.latitude; lon.value = coords.longitude; accuracy = coords.accuracy; source = "device"; },
+      () => say("Location not available. You can leave it unknown."), { enableHighAccuracy: true })
+    : say("Location needs a secure (https) connection.") }, "Use where I am now");
+  lat.oninput = lon.oninput = () => { accuracy = null; source = "user"; };
+  const clear = el("button", { type: "button", onclick: () => { name.value = lat.value = lon.value = ""; type.value = "unknown"; accuracy = null; source = "user"; } }, "Clear");
+  return el("form", { className: "row", onsubmit: attempt(async () => {
+    await api(`photos/${photo.id}/location`, { place_name: name.value, place_type: type.value, accuracy_m: accuracy, source,
+      latitude: lat.value === "" ? null : +lat.value, longitude: lon.value === "" ? null : +lon.value });
+    await render(); }) }, name, el("datalist", { id: "places" }, places.map(p => el("option", { value: p.name }))), type, lat, lon, here, clear, el("button", {}, "Save place"));
+}
+
+function drawBox(frame, overlay, done) {
+  frame.classList.add("drawing"); overlay.classList.add("drawing");
+  say("Drag across the book on the photo");
+  const box = svg("rect", { class: "on" });
+  let from;
+  const at = e => { const r = overlay.getBoundingClientRect();
+    return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height].map(v => Math.round(Math.min(1, Math.max(0, v)) * SCALE)); };
+  const span = to => [Math.min(from[0], to[0]), Math.min(from[1], to[1]), Math.max(from[0], to[0]), Math.max(from[1], to[1])];
+  overlay.onpointerdown = e => { from = at(e); overlay.setPointerCapture(e.pointerId); overlay.append(box); };
+  overlay.onpointermove = e => { if (!from) return; const [a, b, c, d] = span(at(e));
+    for (const [k, v] of Object.entries({ x: a, y: b, width: c - a, height: d - b })) box.setAttribute(k, v); };
+  overlay.onpointerup = attempt(async e => {
+    if (!from) return;
+    const result = span(at(e)); from = null; box.remove();
+    if (result[2] - result[0] < MIN_DRAG || result[3] - result[1] < MIN_DRAG) { say("Too small, drag again"); return; }
+    overlay.onpointerdown = overlay.onpointermove = overlay.onpointerup = null;
+    await done(result);
+  });
+  frame.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function photoView(id, bookId) {
+  const [photo, book] = await Promise.all([api(`photos/${id}`), bookId ? api(`sightings/${bookId}`) : null]);
+  if (book && book.photo_id !== +id) throw new Error("That book is in another photo");
+  const model = el("select", { "aria-label": "Model" }, config.models.map(m => el("option", { value: m.name, disabled: !m.available }, m.available ? m.name : `${m.name} (not installed)`)));
+  model.value = config.default_model;
+  const run = (stages, sighting_id, closer = false) => attempt(async () => { await api(`photos/${id}/run`, { model: model.value, stages, sighting_id, closer }); await render(); });
+  const overlay = svg("svg", { viewBox: `0 0 ${SCALE} ${SCALE}`, preserveAspectRatio: "none", "aria-hidden": "true" });
+  for (const b of photo.books) {
+    const [x1, y1, x2, y2] = b.box, sure = bookName(b).p >= SURE;
+    const rect = svg("rect", { x: x1, y: y1, width: x2 - x1, height: y2 - y1, class: `${sure ? "sure" : "unsure"} ${b.id === +bookId ? "on" : ""}` });
+    rect.addEventListener("click", () => { location.hash = `#/photo/${id}/${b.id}`; });
+    overlay.append(rect);
+  }
+  const frame = el("div", { className: "photo" }, el("img", { src: `/api/images/${id}`, alt: `Photo ${id}` }), overlay);
+  const addMissed = () => drawBox(frame, overlay, async box => {
+    const added = await api(`photos/${id}/sightings`, { box });
+    if (!photo.job?.active) await api(`photos/${id}/run`, { model: model.value, stages: ["read", "identify"], sighting_id: added.id });
+    location.hash = `#/photo/${id}/${added.id}`;
+  });
+  const job = photo.job, busy = !!job?.active;
+  const list = el("ol", { className: "books" }, photo.books.map(b => { const n = bookName(b);
+    return el("li", {}, el("button", { "aria-current": String(b.id === +bookId), onclick: () => { location.hash = `#/photo/${id}/${b.id}`; } },
+      el("span", {}, b.is_book < 0.5 && b.is_book != null ? `Probably not a book: ${n.title}` : n.title, el("div", { className: "soft" }, n.detail)),
+      el("span", { className: "pct" }, pct(n.p)))); }));
+  fill(view, el("h1", {}, `Photo ${id}`), el("p", {}, `${whenText(photo.time)} · ${whereText(photo.location)}`),
+    job?.error ? el("p", { className: "warn" }, `Processing stopped: ${job.error}`) : null, busy ? el("p", {}, `${job.message}…`) : null,
+    el("div", { className: "split" },
+      el("div", { className: "stick" }, frame,
+        el("div", { className: "row" }, el("button", { onclick: addMissed }, "Add a missed book"), model,
+          el("button", { disabled: busy, onclick: run(["find", "read", "identify"]) }, "Run model"),
+          el("button", { disabled: busy, onclick: run(["find", "read", "identify"], undefined, true), title: "Slower. For crowded photos where books were missed." }, "Look closer")),
+        el("details", { open: false }, el("summary", {}, "Edit time and place"), timeForm(photo), await placeForm(photo),
+          el("p", { className: "soft" }, `Earlier values kept: ${photo.time_history.length - 1} times, ${photo.location_history.length - 1} places.`))),
+      el("div", {}, book ? bookPanel(book, { run, busy, redraw: () => drawBox(frame, overlay, async box => {
+        await api(`sightings/${book.id}/outline`, { box });
+        if (!busy) await api(`photos/${id}/run`, { model: model.value, stages: ["read", "identify"], sighting_id: book.id });
+        await render(); }) }) : null,
+        el("h2", {}, `${photo.books.length} books in this photo`), list)));
+  if (busy) poll();
+}
+
+const TRAIL = {
+  outline: () => "outlined it", text: v => `read “${v.text || "nothing"}”${v.design ? ` (${v.design})` : ""}`,
+  isbn: v => `gave ISBN ${v.isbn}`, is_book: v => v.is_book === "yes" ? "called it a book" : "called it not a book" };
+function trailItem(e) {
+  const person = e.source.startsWith("user:");
+  const what = TRAIL[e.type]?.(e.value) ?? `${e.polarity > 0 ? "support" : "reject"}${person ? "" : "s"} ${e.label ? `“${e.label}”` : "none of these"}${e.type === "edition" ? " (edition)" : ""}`;
+  const facts = [`#${e.id}`, e.based_on && `based on #${e.based_on}`, e.method, e.raw_score != null && `raw score ${e.raw_score}`,
+    e.duration_s != null && `${e.duration_s}s`, e.crop_hash && `crop ${e.crop_hash.slice(0, 8)}`, localTime(e.created_at)];
+  return el("li", {}, `${person ? "You" : e.model ?? e.source} ${what}`, el("div", { className: "soft" }, facts.filter(Boolean).join(" · ")));
+}
+function bookPanel(book, { run, busy, redraw }) {
+  const vote = body => attempt(async () => { await api(`sightings/${book.id}/verdict`, { suggestion_visible: book.works.length > 1, ...body }); await render(); });
+  const results = el("div");
+  const title = el("input", { placeholder: "Title", "aria-label": "Title", required: true, value: book.read?.title ?? "" });
+  const author = el("input", { placeholder: "Author", "aria-label": "Author", value: book.read?.author ?? "" });
+  const search = attempt(async () => {
+    results.replaceChildren("Searching…");
+    const own = el("button", { onclick: vote({ kind: "work", title: title.value, authors: author.value }) }, "Use what I typed");
+    try {
+      const found = await api(`search?${new URLSearchParams({ title: title.value, author: author.value })}`);
+      results.replaceChildren(...found.map(d => { const authors = (d.author_name ?? []).join(", ");
+        return el("div", { className: "candidate row" }, el("span", {}, d.title, el("div", { className: "soft" }, [authors, d.first_publish_year].filter(Boolean).join(" · "))),
+          el("button", { onclick: vote({ kind: "work", work_key: d.key, title: d.title, authors }) }, "This one")); }), own);
+    } catch (error) { results.replaceChildren(el("p", { className: "warn" }, error.message), own); }
+  });
+  const isbn = el("input", { placeholder: "ISBN", "aria-label": "ISBN", inputMode: "numeric", required: true });
+  const scanned = async result => { await render(); say(result.message); };
+  return el("section", {}, el("h1", {}, bookName(book).title), el("img", { className: "crop", src: `/api/sightings/${book.id}/crop?box=${book.box}`, alt: "Crop of this book" }),
+    book.read ? el("p", { className: "soft" }, `Reads: ${book.read.text || "nothing legible"}`) : null,
+    book.errors.length ? el("p", { className: "warn" }, `Last problem: ${book.errors.at(-1).error}`) : null,
+    book.works.map(c => el("div", { className: "candidate" }, el("div", { className: "row" },
+      el("span", {}, c.candidate === OTHER ? "None of these" : c.title, el("div", { className: "soft" }, c.detail ?? "")),
+      el("span", { className: "row" }, el("span", { className: "pct" }, pct(c.p)), c.candidate === OTHER ? null : [
+        el("button", { "aria-label": `Yes, ${c.title}`, onclick: vote({ kind: "work", work_id: +c.candidate }) }, "Yes"),
+        el("button", { "aria-label": `No, not ${c.title}`, onclick: vote({ kind: "work", work_id: +c.candidate, polarity: -1 }) }, "No")])),
+      el("meter", { min: 0, max: 1, value: c.p, "aria-label": "Probability" }))),
+    el("p", { className: "soft" }, "Percentages are a starting formula, not yet checked against real accuracy."),
+    book.editions.filter(e => e.candidate !== OTHER).map(e => el("p", {}, `Edition: ${e.title}, ${e.detail} (${pct(e.p)})`)),
+    el("div", { className: "row" }, el("button", { onclick: vote({ kind: "work", cannot_tell: true }) }, "Can’t tell"),
+      el("button", { onclick: vote({ kind: "is_book", is_book: book.is_book < 0.5 ? "yes" : "no" }) }, book.is_book < 0.5 ? "It is a book" : "Not a book"),
+      el("button", { onclick: redraw }, "Redraw outline"), el("button", { disabled: busy, onclick: run(["read", "identify"], book.id) }, "Read again")),
+    el("details", {}, el("summary", {}, "It’s something else"), el("form", { className: "row", onsubmit: search }, title, author, el("button", {}, "Search")), results),
+    el("details", {}, el("summary", {}, "Add ISBN or barcode"),
+      el("form", { className: "row", onsubmit: attempt(async () => scanned(await api(`sightings/${book.id}/isbn`, { isbn: isbn.value }))) }, isbn, el("button", {}, "Save ISBN")),
+      filePicker("Photograph barcode", async e => scanned(await api(`sightings/${book.id}/barcode`, upload(e.target.files[0]))), { capture: "environment" })),
+    el("details", {}, el("summary", {}, `Why? ${book.trail.length} pieces of evidence`), el("ol", { className: "trail" }, book.trail.map(trailItem)),
+      el("h2", {}, "How the belief changed"), el("ol", { className: "trail" }, book.history.map(h =>
+        el("li", {}, h.candidates.map(c => `${c.candidate === OTHER ? "None of these" : c.title} ${pct(c.p)}`).join(", "))))));
+}
+
+function poll() {
+  clearTimeout(timer);
+  const mine = visit;
+  timer = setTimeout(async () => {
+    // Do not redraw under someone who is typing or drawing.
+    const editing = document.activeElement?.matches("input, select") || document.querySelector(".drawing, details[open]");
+    if (mine !== visit) return;
+    if (editing) poll(); else await render();
+  }, POLL_MS);
+}
+async function render() {
+  const mine = ++visit, scroll = window.scrollY;
+  clearTimeout(timer);
+  const [page, id, bookId] = location.hash.replace(/^#\//, "").split("/");
+  try {
+    config ??= await api("config");
+    if (mine !== visit) return;
+    if (page === "photo") await photoView(id, bookId); else if (page === "books") await booksView(); else await photosView();
+    const samePage = shown[0] === page && shown[1] === id, newBook = bookId && shown[2] !== bookId;
+    shown = [page, id, bookId];
+    window.scrollTo(0, samePage ? scroll : 0);
+    if (newBook) document.querySelector("section")?.scrollIntoView({ block: "nearest" });
+  } catch (error) { fill(view, el("p", { className: "warn" }, error.message), el("button", { onclick: render }, "Try again")); }
+}
+window.addEventListener("hashchange", render);
+render();

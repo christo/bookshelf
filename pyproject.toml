@@ -1,0 +1,22 @@
+[project]
+name = "bookshelf"
+version = "0.1.0"
+description = "Local test bench: which books are in these shelf photos, where, when, and how sure are we?"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi", "httpx", "pillow", "pillow-heif", "python-multipart",
+  "rapidfuzz", "uvicorn", "zxing-cpp",
+]
+
+[project.scripts]
+bookshelf = "bookshelf.__main__:main"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

@@ -1,0 +1,54 @@
+operator = "Christo"
+data_dir = "data"
+default_model = "qwen3.5-4b"
+
+[server]
+host = "127.0.0.1"
+port = 8765
+# Names this app answers to. ".ts.net" covers private access through `tailscale serve`.
+allowed_hosts = ["127.0.0.1", "localhost", "*.ts.net"]
+
+[runner]
+command = "llama-server"
+port = 8091
+parallel = 4
+context_per_slot = 8192
+start_timeout_s = 120
+
+[find]
+image_long_side = 1920
+max_books = 100
+max_tokens = 5000
+# "Look closer" splits crowded photos into overlapping tiles.
+tiles_long_side = 3
+tiles_short_side = 2
+tile_margin = 0.12
+tile_image_long_side = 1280
+tile_max_books = 40
+tile_max_tokens = 1500
+
+[read]
+image_long_side = 1024
+max_tokens = 400
+
+[lookup]
+# Sends text read from spines, and ISBNs, to Open Library. Never photos.
+enabled = true
+url = "https://openlibrary.org"
+user_agent = "bookshelf-local-experiment/0.1"
+min_interval_s = 1.0
+parallel = 6
+max_candidates = 5
+
+[models."qwen3.5-4b"]
+file = "models/Qwen3.5-4B-Q4_K_M.gguf"
+sha256 = "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+projector = "models/Qwen3.5-4B-mmproj-F16.gguf"
+projector_sha256 = "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864"
+# Source: huggingface.co/unsloth/Qwen3.5-4B-GGUF at e87f176479d0855a907a41277aca2f8ee7a09523, Apache-2.0
+
+[models."qwen3.5-9b"]
+file = "~/.cache/huggingface/hub/models--unsloth--Qwen3.5-9B-GGUF/snapshots/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q8_0.gguf"
+sha256 = "809626574d0cb43d4becfa56169980da2bb448f2299270f7be443cb89d0a6ae4"
+projector = "~/.cache/huggingface/hub/models--unsloth--Qwen3.5-9B-GGUF/snapshots/3885219b6810b007914f3a7950a8d1b469d598a5/mmproj-F16.gguf"
+projector_sha256 = "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f"

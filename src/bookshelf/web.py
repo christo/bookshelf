@@ -1,0 +1,366 @@
+import io
+import json
+import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from importlib.resources import files
+from pathlib import Path
+from typing import Literal
+
+import httpx
+import zxingcpp
+from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps, UnidentifiedImageError
+from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from . import belief, db, photos
+from .openlibrary import save_edition, save_work, valid_isbn
+from .pipeline import STAGES, Pipeline, add_evidence, add_sighting, outline_of, sightings_of, usable
+
+DATABASE = "bookshelf.sqlite"
+VIEW_LONG_SIDE = 2000
+THUMB_LONG_SIDE = 400
+MAX_UPLOAD_BYTES = 60 * 1024 * 1024
+# Browsers cannot send this header across sites without permission, which blocks forged requests.
+APP_HEADER = "x-bookshelf"
+BARCODE_SCORE = 0.97
+TIME_PATTERNS = {
+    "exact": r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?(\.\d+)?([+-]\d\d:\d\d|Z)?",
+    "day": r"\d{4}-\d\d-\d\d", "month": r"\d{4}-\d\d", "year": r"\d{4}", "unknown": r""}
+
+
+class TimeEdit(BaseModel):
+    precision: Literal["exact", "day", "month", "year", "unknown"]
+    taken_at: str = ""
+
+
+class LocationEdit(BaseModel):
+    latitude: float | None = Field(None, ge=-90, le=90)
+    longitude: float | None = Field(None, ge=-180, le=180)
+    accuracy_m: float | None = Field(None, ge=0)
+    place_name: str = Field("", max_length=200)
+    place_type: Literal["home", "street library", "bookshop", "public library", "unknown"] = "unknown"
+    source: Literal["user", "device"] = "user"
+
+
+class RunRequest(BaseModel):
+    model: str
+    stages: list[Literal["find", "read", "identify"]] = list(STAGES)
+    sighting_id: int | None = None
+    closer: bool = False
+
+
+class Outline(BaseModel):
+    box: list[int] = Field(min_length=4, max_length=4)
+
+
+class Verdict(BaseModel):
+    kind: Literal["work", "is_book"]
+    polarity: Literal[-1, 1] = 1
+    work_id: int | None = None
+    work_key: str | None = None
+    title: str = Field("", max_length=500)
+    authors: str = Field("", max_length=500)
+    cannot_tell: bool = False
+    is_book: Literal["yes", "no"] = "yes"
+    suggestion_visible: bool = True
+
+
+class Isbn(BaseModel):
+    isbn: str
+
+
+def create_app(settings: dict, root: Path) -> FastAPI:
+    con = db.Database(root / settings["data_dir"] / DATABASE)
+    db.initialise(con, settings["operator"])
+    belief.ensure_weight(con, db.OPERATOR, belief.OPERATOR_WEIGHT)
+    pipeline = Pipeline(con, settings, root)
+    worker = ThreadPoolExecutor(1)
+    jobs: dict[int, dict] = {}
+    write_lock = threading.Lock()
+
+    @asynccontextmanager
+    async def lifespan(_):
+        yield
+        worker.shutdown(wait=False, cancel_futures=True)
+        pipeline.runner.stop()
+
+    app = FastAPI(title="Bookshelf", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.pipeline = pipeline
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        if request.method not in ("GET", "HEAD") and APP_HEADER not in request.headers:
+            return JSONResponse({"detail": f"Missing {APP_HEADER} header"}, httpx.codes.FORBIDDEN)
+        response = await call_next(request)
+        response.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        if not request.url.path.startswith("/api/images/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings["server"]["allowed_hosts"])
+
+    def need(table: str, row_id: int):
+        row = con.execute(f"SELECT * FROM {table} WHERE id = ?", (row_id,)).fetchone()
+        if not row:
+            raise HTTPException(httpx.codes.NOT_FOUND, f"No such {table}")
+        return row
+
+    def rows(sql: str, *args) -> list[dict]:
+        return [dict(r) for r in con.execute(sql, args)]
+
+    def start(photo_id: int, request: RunRequest) -> None:
+        if request.model not in settings["models"]:
+            raise HTTPException(httpx.codes.BAD_REQUEST, "Unknown model")
+        if jobs.get(photo_id, {}).get("active"):
+            raise HTTPException(httpx.codes.CONFLICT, "This photo is already being processed")
+        jobs[photo_id] = {"active": True, "message": "Waiting"}
+
+        def work():
+            try:
+                pipeline.run(photo_id, request.model, request.stages,
+                             [request.sighting_id] if request.sighting_id else None, request.closer,
+                             lambda text: jobs[photo_id].update(message=text))
+                jobs[photo_id] = {"active": False, "message": "Done"}
+            except Exception as error:  # shown in the app: one bad run must not stop the queue
+                jobs[photo_id] = {"active": False, "message": "", "error": str(error) or repr(error)}
+        worker.submit(work)
+
+    def describe_photo(photo) -> dict:
+        taken, where = db.latest(con, "photo_time", photo["id"]), db.latest(con, "photo_location", photo["id"])
+        place = need("place", where["place_id"]) if where and where["place_id"] else None
+        return dict(photo) | {
+            "time": dict(taken), "location": dict(where) | {
+                "place_name": place["name"] if place else "", "place_type": place["type"] if place else "unknown"},
+            "book_count": len(sightings_of(con, photo["id"])), "job": jobs.get(photo["id"])}
+
+    def named(candidates: list[dict], table: str) -> list[dict]:
+        for c in candidates:
+            if c["candidate"] != belief.OTHER:
+                row = need(table, int(c["candidate"]))
+                c["title"] = row["title"]
+                c["detail"] = " · ".join(str(row[k]) for k in (
+                    ("authors", "first_year") if table == "work" else ("publisher", "year", "format", "isbn")) if row[k])
+        return candidates
+
+    def describe_sighting(sighting_id: int) -> dict:
+        text = con.execute("SELECT value FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? AND "
+                           "type = 'text' ORDER BY id DESC LIMIT 1", (sighting_id,)).fetchone()
+        return {"id": sighting_id, "box": outline_of(con, sighting_id),
+                "read": json.loads(text["value"]) if text else None,
+                "is_book": next((c["p"] for c in belief.current(con, sighting_id, "is_book")
+                                 if c["candidate"] == belief.YES), None),
+                "works": named(belief.current(con, sighting_id, "work"), "work"),
+                "editions": named(belief.current(con, sighting_id, "edition"), "edition")}
+
+    @app.get("/api/config")
+    def config():
+        return {"default_model": settings["default_model"], "lookup": settings["lookup"]["enabled"],
+                "models": [{"name": m, "available": pipeline.runner.available(m)} for m in settings["models"]]}
+
+    @app.get("/api/photos")
+    def list_photos():
+        return [describe_photo(p) for p in con.execute("SELECT * FROM photo ORDER BY id DESC").fetchall()]
+
+    @app.post("/api/photos")
+    def upload(file: UploadFile, model: str | None = None):
+        data = file.file.read(MAX_UPLOAD_BYTES + 1)
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(httpx.codes.REQUEST_ENTITY_TOO_LARGE, "Photo is too large")
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                width, height = ImageOps.exif_transpose(im).size
+            found = photos.metadata(data)
+        except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+            raise HTTPException(httpx.codes.BAD_REQUEST, "Not a readable photo") from None
+        with write_lock:
+            digest = photos.store(pipeline.originals, data)
+            existing = con.execute("SELECT id FROM photo WHERE file_hash = ?", (digest,)).fetchone()
+            if existing:
+                return {"id": existing["id"], "duplicate": True}
+            photo_id = db.insert(con, "photo", file_hash=digest, file_name=file.filename, width=width, height=height,
+                                 uploaded_by=db.OPERATOR_ID, uploaded_at=db.now())
+            taken, where = found["taken_at"], found["location"]
+            db.insert(con, "photo_time", photo_id=photo_id, taken_at=taken, precision="exact" if taken else "unknown",
+                      source="file", created_at=db.now())
+            db.insert(con, "photo_location", photo_id=photo_id, source="file", created_at=db.now(), **(where or {}))
+        start(photo_id, RunRequest(model=model or settings["default_model"]))
+        return {"id": photo_id, "duplicate": False}
+
+    @app.get("/api/photos/{photo_id}")
+    def get_photo(photo_id: int):
+        return describe_photo(need("photo", photo_id)) | {
+            "books": [describe_sighting(s) for s in sightings_of(con, photo_id)],
+            "time_history": rows("SELECT * FROM photo_time WHERE photo_id = ? ORDER BY id", photo_id),
+            "location_history": rows("SELECT l.*, p.name AS place_name FROM photo_location l LEFT JOIN place p "
+                                     "ON p.id = l.place_id WHERE photo_id = ? ORDER BY l.id", photo_id)}
+
+    @app.post("/api/photos/{photo_id}/run")
+    def run(photo_id: int, request: RunRequest):
+        need("photo", photo_id)
+        if request.sighting_id and need("sighting", request.sighting_id)["photo_id"] != photo_id:
+            raise HTTPException(httpx.codes.BAD_REQUEST, "That book is in another photo")
+        start(photo_id, request)
+        return {"ok": True}
+
+    @app.post("/api/photos/{photo_id}/time")
+    def edit_time(photo_id: int, edit: TimeEdit):
+        need("photo", photo_id)
+        if not re.fullmatch(TIME_PATTERNS[edit.precision], edit.taken_at):
+            raise HTTPException(httpx.codes.BAD_REQUEST, f"Time does not match precision '{edit.precision}'")
+        db.insert(con, "photo_time", photo_id=photo_id, taken_at=edit.taken_at or None, precision=edit.precision,
+                  source=db.OPERATOR, created_at=db.now())
+        return {"ok": True}
+
+    @app.post("/api/photos/{photo_id}/location")
+    def edit_location(photo_id: int, edit: LocationEdit):
+        need("photo", photo_id)
+        if (edit.latitude is None) != (edit.longitude is None):
+            raise HTTPException(httpx.codes.BAD_REQUEST, "Give both latitude and longitude, or neither")
+        place_id, name = None, edit.place_name.strip()
+        if name:
+            con.execute("INSERT INTO place (name, type, latitude, longitude) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT (name) DO UPDATE SET type = excluded.type",
+                        (name, edit.place_type, edit.latitude, edit.longitude))
+            place_id = con.execute("SELECT id FROM place WHERE name = ?", (name,)).fetchone()["id"]
+        db.insert(con, "photo_location", photo_id=photo_id, latitude=edit.latitude, longitude=edit.longitude,
+                  accuracy_m=edit.accuracy_m, place_id=place_id, created_at=db.now(),
+                  source=db.OPERATOR if edit.source == "user" else "device")
+        return {"ok": True}
+
+    @app.get("/api/places")
+    def places():
+        return rows("SELECT * FROM place ORDER BY name")
+
+    @app.get("/api/images/{photo_id}")
+    def image(photo_id: int, thumb: bool = False):
+        need("photo", photo_id)
+        side = THUMB_LONG_SIDE if thumb else VIEW_LONG_SIDE
+        cached = root / settings["data_dir"] / "views" / f"{photo_id}-{side}.jpg"
+        if not cached.exists():
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            cached.write_bytes(photos.jpeg(photos.upright(pipeline.photo_path(photo_id)), side))
+        return FileResponse(cached, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+    @app.post("/api/photos/{photo_id}/sightings")
+    def add_missed(photo_id: int, outline: Outline):
+        need("photo", photo_id)
+        box = usable(outline.box)
+        if not box:
+            raise HTTPException(httpx.codes.BAD_REQUEST, "Outline is too small")
+        sighting_id = add_sighting(con, photo_id)
+        add_evidence(con, sighting_id, "outline", {"box": box}, db.OPERATOR, method="by eye")
+        belief.revise(con, sighting_id)
+        return {"id": sighting_id}
+
+    @app.get("/api/sightings/{sighting_id}")
+    def get_sighting(sighting_id: int):
+        sighting = need("sighting", sighting_id)
+        trail = rows("SELECT e.*, r.stage, r.model, r.model_version, r.prompt_version, r.duration_s, "
+                     "(SELECT crop_hash FROM evidence_link WHERE evidence_id = e.id AND crop_hash IS NOT NULL) AS crop_hash, "
+                     "(SELECT based_on_evidence_id FROM evidence_link WHERE evidence_id = e.id "
+                     " AND based_on_evidence_id IS NOT NULL) AS based_on FROM evidence e "
+                     "LEFT JOIN model_run r ON r.id = e.model_run_id "
+                     "WHERE subject_type = 'sighting' AND subject_id = ? ORDER BY e.id", sighting_id)
+        for item in trail:
+            item["value"] = json.loads(item["value"])
+            if "work_id" in item["value"]:
+                item["label"] = need("work", item["value"]["work_id"])["title"]
+            if "edition_id" in item["value"]:
+                item["label"] = need("edition", item["value"]["edition_id"])["title"]
+        history = [{"created_at": r["created_at"], "candidates": named(json.loads(r["candidates"])[:3], "work")}
+                   for r in con.execute("SELECT * FROM belief WHERE subject_type = 'sighting' AND subject_id = ? AND "
+                                        "question = 'work' ORDER BY id", (sighting_id,)).fetchall()]
+        errors = rows("SELECT stage, model, error, created_at FROM model_run WHERE sighting_id = ? AND error IS NOT NULL",
+                      sighting_id)
+        return describe_sighting(sighting_id) | {
+            "photo_id": sighting["photo_id"], "trail": trail, "history": history, "errors": errors}
+
+    @app.get("/api/sightings/{sighting_id}/crop")
+    def crop(sighting_id: int):
+        sighting = need("sighting", sighting_id)
+        image = photos.upright(pipeline.photo_path(sighting["photo_id"]))
+        return Response(photos.jpeg(photos.crop(image, outline_of(con, sighting_id)),
+                                    settings["read"]["image_long_side"]), media_type="image/jpeg")
+
+    @app.post("/api/sightings/{sighting_id}/outline")
+    def redraw(sighting_id: int, outline: Outline):
+        need("sighting", sighting_id)
+        box = usable(outline.box)
+        if not box:
+            raise HTTPException(httpx.codes.BAD_REQUEST, "Outline is too small")
+        add_evidence(con, sighting_id, "outline", {"box": box}, db.OPERATOR, method="by eye", suggestion_visible=1)
+        return {"ok": True}
+
+    @app.post("/api/sightings/{sighting_id}/verdict")
+    def verdict(sighting_id: int, v: Verdict):
+        need("sighting", sighting_id)
+        if v.kind == "is_book":
+            value = {"is_book": v.is_book}
+        elif v.cannot_tell:
+            value = {belief.OTHER: True}
+        elif v.work_id:
+            value = {"work_id": need("work", v.work_id)["id"]}
+        elif v.title.strip():
+            if v.work_key:
+                work_id = save_work(con, {"key": v.work_key, "title": v.title.strip(), "author_name": [v.authors]})
+            else:
+                work_id = db.insert(con, "work", title=v.title.strip(), authors=v.authors.strip())
+            value = {"work_id": work_id}
+        else:
+            raise HTTPException(httpx.codes.BAD_REQUEST, "Choose a title")
+        add_evidence(con, sighting_id, v.kind, value, db.OPERATOR, polarity=v.polarity, raw_score=1.0,
+                     method="by eye", suggestion_visible=int(v.suggestion_visible))
+        belief.revise(con, sighting_id)
+        return describe_sighting(sighting_id)
+
+    def apply_isbn(sighting_id: int, text: str, method: str) -> dict:
+        need("sighting", sighting_id)
+        isbn = valid_isbn(text)
+        if not isbn:
+            raise HTTPException(httpx.codes.BAD_REQUEST, "That is not a valid ISBN")
+        base = add_evidence(con, sighting_id, "isbn", {"isbn": isbn}, db.OPERATOR, raw_score=BARCODE_SCORE, method=method)
+        try:
+            found = pipeline.library.by_isbn(isbn)
+        except (httpx.HTTPError, RuntimeError):
+            return {"isbn": isbn, "found": False, "message": "ISBN saved, but the lookup failed. Try again later."}
+        if not found:
+            return {"isbn": isbn, "found": False, "message": "ISBN saved, but Open Library does not have it."}
+        work_id = save_work(con, found[0])
+        edition_id = save_edition(con, work_id, found[1], isbn)
+        for kind, value in (("work", {"work_id": work_id}), ("edition", {"edition_id": edition_id})):
+            derived = add_evidence(con, sighting_id, kind, value, db.OPERATOR, raw_score=BARCODE_SCORE, method=method)
+            db.insert(con, "evidence_link", evidence_id=derived, based_on_evidence_id=base)
+        belief.revise(con, sighting_id)
+        return {"isbn": isbn, "found": True, "message": found[0]["title"]}
+
+    @app.post("/api/sightings/{sighting_id}/isbn")
+    def isbn(sighting_id: int, body: Isbn):
+        return apply_isbn(sighting_id, body.isbn, "typed ISBN")
+
+    @app.post("/api/sightings/{sighting_id}/barcode")
+    def barcode(sighting_id: int, file: UploadFile):
+        try:
+            with Image.open(io.BytesIO(file.file.read(MAX_UPLOAD_BYTES))) as im:
+                codes = [c.text for c in zxingcpp.read_barcodes(ImageOps.exif_transpose(im).convert("RGB"))]
+        except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+            raise HTTPException(httpx.codes.BAD_REQUEST, "Not a readable photo") from None
+        code = next((c for c in codes if valid_isbn(c)), None)
+        if not code:
+            raise HTTPException(httpx.codes.BAD_REQUEST, "No ISBN barcode found in that photo")
+        return apply_isbn(sighting_id, code, "barcode")
+
+    @app.get("/api/search")
+    def search(title: str, author: str = ""):
+        try:
+            return pipeline.library.search(title, author)
+        except (httpx.HTTPError, RuntimeError) as error:
+            raise HTTPException(httpx.codes.BAD_GATEWAY, f"Lookup failed: {error}") from None
+
+    app.mount("/", StaticFiles(directory=str(files("bookshelf").joinpath("static")), html=True))
+    return app
