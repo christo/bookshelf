@@ -14,8 +14,15 @@ from .setup import folder
 
 FINDER, TRACER = "rf-detr", "sam2.1"
 NAME = f"{FINDER}+{TRACER}"
-METHOD = "trace-then-choose-1"  # change when better outlines are worth redoing old photos for
+METHOD = "trace-then-choose-2"  # change when better outlines are worth redoing old photos for
 BOOK_CLASS = 84
+# Measuring blur. Sizes are in pixels of a copy this long.
+BLUR_LONG_SIDE = 1400
+NOISE_BLUR, REBLUR = 1.0, 2.0
+MIN_STEEPNESS, MIN_EDGE_PIXELS = 15, 10
+RIDGE = 0.98
+INNER = 0.85  # leaves out the outline's rim, which may show a sharper book in front
+SHARPEST_EDGES = 25  # percentile
 BATCH = 4
 MASK_WIDTH = 384
 MIN_FILL, MIN_TRACED_FILL = 0.6, 0.82  # how much of its fitted rectangle a mask must cover
@@ -232,6 +239,34 @@ def reading_order(books: list[dict]) -> list[dict]:
         else:
             row.append(book)
     return [b for row in rows for b in sorted(row, key=lambda b: np.mean(b["quad"], axis=0)[0])]
+
+
+def blurs(image, quads: list) -> list[float | None]:
+    """How wide the edges inside each outline are, in pixels. None where there are too few edges to tell.
+
+    Blurring a photo again barely changes edges that were already soft, however faint or strong they are, so dark
+    and pale books compare fairly (Zhuo and Sim, "Defocus map estimation from a single image").
+    """
+    scale = BLUR_LONG_SIDE / max(image.size)
+    small = image.convert("L").resize((round(image.width * scale), round(image.height * scale)))
+    plain = cv2.GaussianBlur(np.asarray(small, np.float32), (0, 0), NOISE_BLUR)
+
+    def steepness(pixels):
+        return np.hypot(cv2.Sobel(pixels, cv2.CV_32F, 1, 0), cv2.Sobel(pixels, cv2.CV_32F, 0, 1))
+    before, after = steepness(plain), steepness(cv2.GaussianBlur(plain, (0, 0), REBLUR))
+    ridges = (before > MIN_STEEPNESS) & (before >= RIDGE * cv2.dilate(before, np.ones((3, 3))))
+    widths = []
+    for quad in quads:
+        points = np.array(quad) * scale
+        inside = np.zeros(plain.shape, np.uint8)
+        cv2.fillConvexPoly(inside, np.int32(points.mean(axis=0) + (points - points.mean(axis=0)) * INNER), 1)
+        edges = ridges & (inside > 0)
+        if edges.sum() < MIN_EDGE_PIXELS:
+            widths.append(None)
+            continue
+        ratio = np.maximum(before[edges] / np.maximum(after[edges], 1e-3), 1.001)
+        widths.append(round(float(np.percentile(REBLUR / np.sqrt(ratio**2 - 1), SHARPEST_EDGES)), 2))
+    return widths
 
 
 class Outliner:

@@ -25,6 +25,7 @@ from bookshelf.openlibrary import (
     valid_isbn,
 )
 from bookshelf.outline import (
+    blurs,
     distinct,
     fit_corners,
     in_order,
@@ -34,7 +35,7 @@ from bookshelf.outline import (
     tiles,
     whole_books,
 )
-from bookshelf.pipeline import Job, add_evidence
+from bookshelf.pipeline import OUT_OF_FOCUS, Job, add_evidence
 from bookshelf.settings import load_settings as load_any_settings
 from bookshelf.setup import fetch, setup
 from bookshelf.web import create_app
@@ -614,3 +615,38 @@ def test_photos_from_an_older_outliner_are_outlined_again(client, photo, monkeyp
     assert pipeline.remaining_stages(photo["id"]) == []
     monkeypatch.setattr(FakeOutliner, "version", lambda self: "newer")
     assert pipeline.remaining_stages(photo["id"]) == ["find", "read", "identify"]
+
+
+def test_blur_is_measured_whatever_the_contrast():
+    rng = np.random.default_rng(1)
+    pattern = Image.fromarray(rng.integers(0, 2, (30, 70), np.uint8) * 255).resize((1400, 600), Image.Resampling.NEAREST)
+    strong = np.asarray(pattern, np.float32)
+    sharp, faint = strong, 100 + strong * 0.25
+    left, right = box(20, 20, 680, 580), box(720, 20, 1380, 580)
+    for picture in (sharp, faint):
+        mixed = np.hstack([picture[:, :700], cv2.GaussianBlur(picture, (0, 0), 5)[:, 700:]])
+        focused, blurred = blurs(Image.fromarray(np.uint8(mixed)), [left, right])
+        assert focused < OUT_OF_FOCUS < blurred
+    assert blurs(Image.new("RGB", (1400, 600)), [left]) == [None]
+
+
+@pytest.mark.parametrize("widths, kept", [([0.8, 3.0, 3.0], 1), ([3.0, 3.0, 3.0], 3), ([0.8, None, 3.0], 2)])
+def test_blurred_background_is_left_out_unless_nothing_is_sharp(client, monkeypatch, widths, kept):
+    monkeypatch.setattr(FakeOutliner, "quads", [box(300, 200, 500, 800), box(0, 200, 50, 800), box(900, 200, 1000, 800)])
+    monkeypatch.setattr("bookshelf.pipeline.blurs", lambda image, quads: widths)
+    photo = finished(client, client.post("/api/photos", files={"file": png("navy")}).json()["id"])
+    assert len(photo["books"]) == photo["book_count"] == kept
+    assert sum(sum(b["per_photo"].values()) for b in client.get("/api/books").json()) == kept
+    assert len(photo["background"]) == 3 - kept and all(b["read"] is None for b in photo["background"])
+    if photo["background"]:
+        assert photo["cut_sides"]["right"] == 0
+        client.post(f"/api/sightings/{photo['background'][0]['id']}/verdict", json={"kind": "is_book", "is_book": "yes"})
+        assert len(client.get(f"/api/photos/{photo['id']}").json()["books"]) == kept + 1
+
+
+def test_edge_pieces_behind_a_held_book_are_background(client, monkeypatch):
+    monkeypatch.setattr(FakeOutliner, "quads", [box(300, 200, 500, 800), box(600, 200, 650, 800), box(700, 200, 750, 800), box(100, 0, 150, 90)])
+    monkeypatch.setattr("bookshelf.pipeline.blurs", lambda image, quads: [0.8, 3.0, 3.0, 1.0])
+    photo = finished(client, client.post("/api/photos", files={"file": png("teal")}).json()["id"])
+    assert (len(photo["books"]), len(photo["partial"]), len(photo["background"])) == (1, 0, 3)
+    assert not any(photo["cut_sides"].values())

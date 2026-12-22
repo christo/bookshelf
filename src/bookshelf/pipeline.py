@@ -10,6 +10,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 import cv2
 import httpx
@@ -19,7 +20,7 @@ from PIL import Image
 from . import belief, db, overlaps, photos
 from .llama import Runner
 from .openlibrary import GOOD_MATCH, OpenLibrary, save_as_read, save_work, searchable
-from .outline import NAME, Outliner, area, in_order, overlap, straighten
+from .outline import NAME, Outliner, area, blurs, in_order, overlap, straighten
 
 STAGES = ("find", "match", "read", "identify")
 SAME_SHELF = "same_shelf"
@@ -33,6 +34,7 @@ MIN_CANDIDATE_SCORE = 0.6
 AS_READ_SCORE, AS_READ_NO_AUTHOR_SCORE = 0.7, 0.65
 EDGE = 8  # outlines this close to the photo's edge may be cut off by it
 MAX_PARTIAL_LENGTH = 0.5  # as a share of the typical whole book in the same photo
+OUT_OF_FOCUS = 1.6  # edges wider than this are behind or in front of what the photo is of
 STUTTER = re.compile(r"(.{1,4}?)\1{9,}", re.DOTALL)  # a model stuck repeating itself, not text on a book
 MIN_OUTLINE_AREA = 20
 MAX_TEXT = 200
@@ -102,18 +104,38 @@ def partial(outlines: dict[int, list], width: int, height: int) -> set[int]:
     return {s for s in cut if length(outlines[s]) < MAX_PARTIAL_LENGTH * np.median(whole)}
 
 
-def split_sightings(con: db.Database, photo_id: int) -> tuple[list[int], list[int]]:
-    """Books to work on, and partial ones to leave out unless a person has touched them."""
+def out_of_focus(con: db.Database, sightings: list[int]) -> set[int]:
+    """Blurred outlines in a photo that has something sharp. If all is blurred, the photo is just shaky."""
+    blur = {s: con.execute("SELECT json_extract(value, '$.blur') FROM evidence WHERE subject_type = 'sighting' AND "
+                           "subject_id = ? AND type = 'outline' AND model_run_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+                           (s,)).fetchone() for s in sightings}
+    known = {s: row[0] for s, row in blur.items() if row and row[0] is not None}
+    blurred = {s for s, width in known.items() if width > OUT_OF_FOCUS}
+    return blurred if len(blurred) < len(known) else set()
+
+
+class Split(NamedTuple):
+    """What was outlined in a photo. Only books are read and tracked, plus anything a person has touched."""
+    books: list[int]
+    cut: list[int]
+    background: list[int]
+
+
+def split_sightings(con: db.Database, photo_id: int) -> Split:
     found = latest_sightings(con, photo_id)
+    touched = {s for s in found if con.execute("SELECT 1 FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? "
+                                               "AND model_run_id IS NULL", (s,)).fetchone()}
+    background = out_of_focus(con, found) - touched
     photo = con.execute("SELECT width, height FROM photo WHERE id = ?", (photo_id,)).fetchone()
-    cut = partial({s: outline_of(con, s) for s in found}, photo["width"], photo["height"])
-    cut = {s for s in cut if not con.execute("SELECT 1 FROM evidence WHERE subject_type = 'sighting' AND subject_id = ? "
-                                             "AND model_run_id IS NULL", (s,)).fetchone()}
-    return [s for s in found if s not in cut], sorted(cut)
+    cut = partial({s: outline_of(con, s) for s in found if s not in background}, photo["width"], photo["height"]) - touched
+    books = [s for s in found if s not in cut | background]
+    if len(background) > len(books):  # a photo of a few books in front of others, whose edges do not matter
+        cut, background = set(), background | cut
+    return Split(books, sorted(cut), sorted(background))
 
 
 def sightings_of(con: db.Database, photo_id: int) -> list[int]:
-    return split_sightings(con, photo_id)[0]
+    return split_sightings(con, photo_id).books
 
 
 def latest_sightings(con: db.Database, photo_id: int) -> list[int]:
@@ -323,7 +345,9 @@ class Pipeline:
         image = photos.upright(self.photo_path(photo_id))
         books = self.outliner.outline(image)
         scale = np.array([photos.OUTLINE_SCALE / image.width, photos.OUTLINE_SCALE / image.height])
-        found = [b | {"quad": quad} for b in books if (quad := usable((np.array(b["quad"]) * scale).tolist()))]
+        measured = zip(books, blurs(image, [b["quad"] for b in books]), strict=True)
+        found = [b | {"quad": quad, "blur": blur} for b, blur in measured
+                 if (quad := usable((np.array(b["quad"]) * scale).tolist()))]
         run = self._record("find", NAME, self.outliner.version(), started, method="find then trace", photo_id=photo_id,
                            raw_output=found)
         known = {s: outline_of(self.con, s) for s in all_sightings(self.con, photo_id)}
@@ -333,8 +357,8 @@ class Pipeline:
                 del known[match]
             else:
                 match = add_sighting(self.con, photo_id)
-            add_evidence(self.con, match, "outline", {"quad": book["quad"]}, f"model:{NAME}", raw_score=book["score"],
-                         model_run_id=run)
+            add_evidence(self.con, match, "outline", {"quad": book["quad"], "blur": book["blur"]}, f"model:{NAME}",
+                         raw_score=book["score"], model_run_id=run)
 
     def match(self, photo_id: int) -> None:
         """Look for earlier photos of the same shelf. Pictures never change, so each pair is compared once."""

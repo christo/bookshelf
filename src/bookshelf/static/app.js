@@ -189,8 +189,7 @@ async function photosView() {
     grid.replaceChildren(...photos.length ? photos.map(photoCard) : [el("p", {}, "No photos yet. Add one of a shelf, a stack or a single book.")]);
     if (photos.some(p => p.job?.active)) poll(refresh);
   };
-  fill(view, el("h1", {}, "Photos"), el("div", { className: "row" }, addButtons("Take photo")),
-    config.lookup ? el("p", { className: "soft" }, `Photos stay on the laptop. Text read from spines is sent to Open Library${config.google ? " and Google Books" : ""} to look up titles.`) : null, grid);
+  fill(view, el("h1", {}, "Photos"), el("div", { className: "row" }, addButtons("Take photo")), grid);
   await refresh();
 }
 // Where several photos arrive together: what happened to each, and what to do next.
@@ -300,7 +299,7 @@ async function photoView(id, bookId) {
   const editor = el("details", { className: "editor" }, el("summary", { className: "button" }, "Edit time and place"),
     el("h2", {}, "Time taken"), timeForm(photo), el("h2", {}, "Place"), await placeForm(photo),
     el("p", { className: "soft" }, `Earlier values are kept: ${plural(photo.time_history.length - 1, "time")}, ${plural(photo.location_history.length - 1, "place")}.`));
-  const status = el("div"), next = el("div"), count = el("h2"), list = el("ol", { className: "books" }), cut = el("details");
+  const status = el("div"), next = el("div"), count = el("h2"), list = el("ol", { className: "books" }), cut = el("details"), background = el("details");
   const entries = (books, busy) => books.map(b => { const n = bookName(b, busy);
       return el("li", {}, el("button", { "aria-current": String(b.id === +bookId), onclick: () => { location.hash = `#/photo/${id}/${b.id}`; } },
         el("span", {}, b.is_book < 0.5 && b.is_book != null ? `Probably not a book: ${n.title}` : n.title, el("div", { className: "soft" }, n.detail)),
@@ -317,20 +316,23 @@ async function photoView(id, bookId) {
     });
   };
   const showNext = latest => next.replaceChildren(...book ? [] : [nextCard([latest], places), ...overlapPanel(latest)]);
-  const showBooks = (books, partial, busy) => {
+  const leftOut = (part, books, summary, why, busy) => {
+    part.hidden = !books.length;
+    part.replaceChildren(el("summary", {}, summary), el("p", { className: "soft" }, `${why}, so left out. Correct one to include it.`),
+      el("ol", { className: "books" }, entries(books, busy)));
+  };
+  const showBooks = ({ books, partial, background: blurred }, busy) => {
     count.textContent = `${plural(books.length, "book")} in this photo`;
     list.replaceChildren(...entries(onePerTitle(books), busy));
-    cut.hidden = !partial.length;
-    cut.replaceChildren(el("summary", {}, `${plural(partial.length, "piece")} cut off by the photo's edge`),
-      el("p", { className: "soft" }, "Usually books on another shelf, so they are left out. Correct one to include it."),
-      el("ol", { className: "books" }, entries(partial, busy)));
+    leftOut(cut, partial, `${plural(partial.length, "piece")} cut off by the photo's edge`, "Usually books on another shelf", busy);
+    leftOut(background, blurred, `${blurred.length} in the background`, "Not what this photo is of", busy);
     if (!frame.classList.contains("drawing")) drawOutlines(books, busy);
   };
   // While a job runs, update only the progress and results, so nothing being typed, drawn or chosen is lost.
   const follow = async () => {
     const latest = await api(`photos/${id}`), running = latest.job?.active;
     if (!status.isConnected) return;
-    if (running) { status.replaceChildren(jobPanel(latest.job)); showBooks(latest.books, latest.partial, true); if (!isEditing()) showNext(latest); poll(follow); }
+    if (running) { status.replaceChildren(jobPanel(latest.job)); showBooks(latest, true); if (!isEditing()) showNext(latest); poll(follow); }
     else if (isEditing()) status.replaceChildren(el("section", { className: "working" }, el("p", {}, "Finished. "), el("button", { className: "primary", onclick: render }, "Show results")));
     else { await render(); say(latest.job?.error ? "Processing stopped" : `Finished: ${plural(latest.books.length, "book")} found. Tap any book to check or correct it.`); }
   };
@@ -338,7 +340,7 @@ async function photoView(id, bookId) {
     job?.error ? el("p", { className: "warn" }, `Processing stopped: ${job.error}. Press “Outline and read again” to retry.`) : null,
     el("div", { className: "split" },
       el("div", { className: "stick" }, frame, status),
-      el("div", {}, side, next, count, list, cut,
+      el("div", {}, side, next, count, list, cut, background,
         el("div", { className: "row" }, el("button", { onclick: addMissed }, "Add a missed book"), model,
           el("button", { disabled: busy, onclick: run(["find", "read", "identify"]), title: "Outlines and reads every book again. Your corrections are kept." }, "Outline and read again")),
         el("dl", { className: "facts" },
@@ -354,7 +356,7 @@ async function photoView(id, bookId) {
     });
     side.replaceChildren(el("div", { className: "row" }, go(-1), go(1)), bookPanel(book, { busy: busy || book.job?.active, adjust, again: attempt(async () => { await readAgain(book.id); await render(); }) }));
   }
-  showBooks(photo.books, photo.partial, busy);
+  showBooks(photo, busy);
   showNext(photo);
   if (!busy && book?.job?.active) {
     const followBook = async () => {
@@ -438,7 +440,7 @@ function poll(update) {
       await update();
       if (outdated && mine === visit && !isEditing()) reload();
     }
-    catch { if (mine === visit) { say("Can’t reach the laptop. Trying again…"); poll(update); } }
+    catch { if (mine === visit) { say("Can’t connect. Trying again…"); poll(update); } }
   }, POLL_MS);
 }
 async function render() {

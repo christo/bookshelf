@@ -248,7 +248,7 @@ def create_app(settings: dict, root: Path) -> FastAPI:
 
     @app.get("/api/config")
     def config():
-        return {"default_model": settings["default_model"], "lookup": settings["lookup"]["enabled"], "sure": belief.SURE, "google": pipeline.library.google.enabled,
+        return {"default_model": settings["default_model"], "sure": belief.SURE,
                 "models": [{"name": m, "available": pipeline.runner.available(m)} for m in settings["models"]]}
 
     @app.get("/api/photos")
@@ -336,9 +336,9 @@ def create_app(settings: dict, root: Path) -> FastAPI:
     def get_photo(photo_id: int):
         seen = copies.current()
         photo = describe_photo(need("photo", photo_id), seen)
-        books, cut = (reading_order([describe_in_photo(photo_id, s, seen) for s in part]) for part in split_sightings(con, photo_id))
+        books, cut, background = (reading_order([describe_in_photo(photo_id, s, seen) for s in part]) for part in split_sightings(con, photo_id))
         return photo | {
-            "books": books, "partial": cut, "cut_sides": seen.cut_sides(photo_id),
+            "books": books, "partial": cut, "background": background, "cut_sides": seen.cut_sides(photo_id),
             "time_history": rows("SELECT * FROM photo_time WHERE photo_id = ? ORDER BY id", photo_id),
             "location_history": rows("SELECT l.*, p.name AS place_name FROM photo_location l LEFT JOIN place p "
                                      "ON p.id = l.place_id WHERE photo_id = ? ORDER BY l.id", photo_id)}

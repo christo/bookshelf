@@ -7,7 +7,7 @@ import numpy as np
 
 from . import belief, db, photos
 from .overlaps import same_books, small_copy
-from .pipeline import SAME_SHELF, at_edge, latest_sightings, outline_of, split_sightings
+from .pipeline import SAME_SHELF, at_edge, outline_of, split_sightings
 
 
 def links(con: db.Database) -> dict[tuple[int, int], list]:
@@ -22,6 +22,12 @@ def links(con: db.Database) -> dict[tuple[int, int], list]:
         else:
             found[pair] = value["matrices"]
     return {pair: matrices for pair, matrices in found.items() if pair not in refused}
+
+
+def in_focus(con: db.Database, photo_id: int) -> dict[int, list]:
+    """Outlines of whole and cut-off books, without the blurred background."""
+    split = split_sightings(con, photo_id)
+    return {s: outline_of(con, s) for s in split.books + split.cut}
 
 
 def top_work(con: db.Database, sighting_id: int) -> dict | None:
@@ -49,7 +55,7 @@ class Copies:
         for pair, matrices in linked.items():
             key = (pair, state[pair[0]], state[pair[1]])
             if key not in self.pairs:
-                outlines = [{s: outline_of(self.con, s) for s in latest_sightings(self.con, p)} for p in pair]
+                outlines = [in_focus(self.con, p) for p in pair]
                 self.pairs[key] = same_books(*outlines, matrices, tuple(small_copy(self.photo_path(p)) for p in pair))
             fresh[key] = self.pairs[key]
         self.pairs = fresh
@@ -96,7 +102,7 @@ class Seen:
 
     def whole(self, photo_id: int, sighting_id: int) -> bool:
         if photo_id not in self.whole_in:
-            outlines = {s: outline_of(self.con, s) for s in split_sightings(self.con, photo_id)[0]}
+            outlines = {s: outline_of(self.con, s) for s in split_sightings(self.con, photo_id).books}
             self.whole_in[photo_id] = outlines.keys() - at_edge(outlines)
         return sighting_id in self.whole_in[photo_id]
 
@@ -107,7 +113,7 @@ class Seen:
 
     def cut_sides(self, photo_id: int) -> dict[str, int]:
         """How many books run off each side of a photo and are not seen whole in another."""
-        outlines = {s: outline_of(self.con, s) for s in latest_sightings(self.con, photo_id)}
+        outlines = in_focus(self.con, photo_id)
         sides = dict.fromkeys(("left", "top", "right", "bottom"), 0)
         for s in at_edge(outlines):
             if any(self.whole(*view) for view in self.groups.get(s, {}).items()):
