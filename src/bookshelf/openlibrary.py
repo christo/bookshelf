@@ -165,6 +165,12 @@ def support(title: str, author: str, text: str, doc: dict) -> float:
     return min(share_found(record, printed), share_found(read, record + writers))
 
 
+def named_after_author(doc: dict) -> bool:
+    """Such as a file about an artist. It would match any book whose author was taken for the title."""
+    title = utils.default_process(doc["title"]).split()
+    return share_found(title, [w for name in doc["author_name"] for w in words_of(name)]) == 1
+
+
 def title_beside_author(title: str, author: str, text: str) -> str:
     """The title, or the rest of the text if what was read as the title is only the author's name."""
     lines = [line.strip() for line in re.split(r"[\n/]", text)]
@@ -276,7 +282,8 @@ class GoogleBooks(Catalogue):
                 "author_name": info.get("authors", []), "first_publish_year": int(year[0]) if year else None}
 
     def search(self, title: str, author: str) -> list[dict]:
-        return [self.as_work(v) for v in self.volumes(f"{title} {author}".strip())]
+        works = map(self.as_work, self.volumes(f"{title} {author}".strip()))
+        return [w for w in works if w["author_name"] and not named_after_author(w)]
 
     def by_isbn(self, isbn: str) -> tuple[dict, dict] | None:
         for volume in self.volumes(f"isbn:{isbn}"):

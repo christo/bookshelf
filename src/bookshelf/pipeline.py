@@ -49,7 +49,7 @@ MIN_OUTLINE_AREA = 20
 MAX_TEXT = 200
 
 READ_PROMPT_VERSION = "read-2"
-MATCHING = "+match-3"  # change when better matching is worth looking up unsure books again
+MATCHING = "+match-4"  # change when better matching is worth looking up unsure books again
 READ_PROMPT = (
     "This crop shows the spine or cover of one book, magazine or other publication, possibly with slivers of its "
     "neighbours. Transcribe only the main one. "

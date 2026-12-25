@@ -525,6 +525,16 @@ def test_google_books_fills_gaps_only_with_a_key(tmp_path):
     assert not con.execute("SELECT 1 FROM lookup_cache WHERE query LIKE '%secret%'").fetchone()
 
 
+def test_google_records_without_an_author_or_named_after_one_are_left_out(tmp_path, monkeypatch):
+    config = load_settings(ROOT)
+    google = GoogleBooks(db.Database(tmp_path / "test.sqlite"), config["lookup"], config["google_books"])
+    records = [("Users", None), ("Beeban Kidron", ["Beeban Kidron"]), ("Users", ["Beeban Kidron"])]
+    monkeypatch.setattr(google, "volumes", lambda _: [
+        {"id": str(i), "volumeInfo": {"title": title} | ({"authors": authors} if authors else {})}
+        for i, (title, authors) in enumerate(records)])
+    assert [w["key"] for w in google.search("Users", "")] == ["google:2"]
+
+
 def test_google_books_failure_does_not_stop_lookups(tmp_path):
     con = db.Database(tmp_path / "test.sqlite")
     db.initialise(con, "Tester")
