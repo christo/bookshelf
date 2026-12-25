@@ -39,6 +39,7 @@ from bookshelf.outline import (
     reading_order,
     straighten,
     tiles,
+    two_spines,
     visible,
     whole_books,
 )
@@ -164,6 +165,21 @@ def test_a_title_is_doubted_if_another_model_could_read_none(client, monkeypatch
     client.post(f"/api/photos/{photo['id']}/run", json={"model": SECOND})
     best = finished(client, photo["id"])["books"][0]["works"][0]
     assert best["title"] == "Dune" and best["p"] < belief.SURE
+
+
+def test_an_outline_of_two_books_is_split_even_if_neither_was_found_by_itself():
+    whole = np.array(box(400, 100, 500, 900), float)
+
+    def trace(left, right, sure=0.9, fill=0.9):
+        return np.array(box(left, 100, right, 900), float), fill, sure
+    one, other = trace(400, 450), trace(450, 500)
+    split = two_spines(whole, [trace(400, 500), one, trace(430, 480), other], [])
+    assert [quad[:, 0].min() for quad in split] == [400, 450]
+    assert two_spines(whole, [one, trace(480, 500)], []) is None  # one spine and its shadow
+    assert two_spines(whole, [one, trace(450, 500, fill=0.5)], []) is None
+    unsure = trace(450, 500, sure=0.5)
+    assert two_spines(whole, [one, unsure], []) is None
+    assert two_spines(whole, [one, unsure], [one[0]]) is not None
 
 
 def test_what_a_model_made_of_two_books_does_not_count_once_they_are_split(client, photo):

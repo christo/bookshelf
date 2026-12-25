@@ -4,6 +4,7 @@ RF-DETR knows what a book is but traces loosely, so it finds books at several zo
 SAM traces edges tightly but does not know what a book is, so it only tightens what RF-DETR found.
 """
 
+import itertools
 import math
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from .setup import folder
 
 FINDER, TRACER = "rf-detr", "sam2.1"
 NAME = f"{FINDER}+{TRACER}"
-METHOD = "trace-then-choose-4"  # change when better outlines are worth redoing old photos for
+METHOD = "trace-then-choose-5"  # change when better outlines are worth redoing old photos for
 BOOK_CLASS = 84
 CANVAS, RING_TOLERANCE, MIN_RING_AREA = 1000, 2, 20  # on the 0-1000 scale outlines use
 # Measuring blur. Sizes are in pixels of a copy this long.
@@ -40,6 +41,10 @@ MIN_REACH, MIN_LUMP_FILL, SAME_WIDTH, MIN_PART_SCORE = 0.7, 0.5, 0.6, 0.4
 PROMPT_POINTS = (0.2, 0.5, 0.8)
 BARELY_MOVED = 0.85  # an outline this close to an earlier one shows the same thing
 MIN_STRIP = 0.25  # as a share of the width of the outline it is left over from
+# Splitting an outline that holds two books. Looser limits also cut spines from their own covers, page edges and shadows.
+SPLIT_LINES = (0.15, 0.25, 0.5, 0.75, 0.85)  # where across the outline to look for a spine
+MIN_SPLIT_FILL, MIN_SPLIT_COVER, MIN_SPLIT_SHARE, MIN_SPLIT_SURENESS = 0.75, 0.7, 0.36, 0.75
+MAX_SPLIT_OVERLAP = 0.1
 
 
 def area(quad) -> float:
@@ -240,6 +245,23 @@ def leftover(part, whole) -> np.ndarray | None:
     return cv2.perspectiveTransform(strip[None], np.linalg.inv(flatten))[0]
 
 
+def two_spines(whole, traces: list[tuple[np.ndarray, float, float]], found: list) -> tuple | None:
+    """The best two outlines, of those traced with their fill and sureness, that lie side by side and make up the whole.
+    Unsure ones count only if one of the two was also found by itself."""
+    spines = [t for t in traces if t[1] >= MIN_SPLIT_FILL and inside(t[0], whole) and runs_alongside(t[0], whole)]
+    best, best_score = None, 0.0
+    for (one, fill, sure), (other, its_fill, its_sure) in itertools.combinations(spines, 2):
+        smaller, shared = min(area(one), area(other)), shared_area(one, other)
+        cover = (shared_area(one, whole) + shared_area(other, whole) - shared) / area(whole)
+        score = cover * min(fill, its_fill)
+        if (score > best_score and cover >= MIN_SPLIT_COVER and shared <= MAX_SPLIT_OVERLAP * smaller
+                and smaller >= MIN_SPLIT_SHARE * area(whole)
+                and (min(sure, its_sure) >= MIN_SPLIT_SURENESS
+                     or any(overlap(half, f) >= SAME_BOOK for half in (one, other) for f in found))):
+            best, best_score = (one, other), score
+    return best
+
+
 def fragment(book: dict, books: list[dict]) -> bool:
     """Whether an outline is only a length of a book that is also outlined whole."""
     width = np.linalg.norm(sides(book["quad"])[1])
@@ -366,8 +388,9 @@ class Outliner:
             books = whole_books(pooled(self._find(image)))
             self._trace(image, books)
             books += self._missed_beside(image, books)
+            final = self._split(image, distinct(whole_books(books), self.config["min_support"]), books)
         return [{"quad": in_order(b["quad"]), "score": round(b["score"], 3), "traced": b["traced"]}
-                for b in reading_order(distinct(whole_books(books), self.config["min_support"]))]
+                for b in reading_order(final)]
 
     def _find(self, image) -> list[dict]:
         parts, books = tiles(*image.size, self.config["zooms"]), []
@@ -415,34 +438,55 @@ class Outliner:
         return (all(h["traced"] and inside(h["quad"], whole["quad"]) and runs_alongside(h["quad"], whole["quad"]) for h in halves)
                 and shared_area(one, other) < MOSTLY_COVERED / 2 * min(area(one), area(other)))
 
+    def _split(self, image, books: list[dict], found: list[dict]) -> list[dict]:
+        """Replace each outline that holds two books, whether or not either was found by itself."""
+        final = []
+        for book in books:
+            a, b, c, d = lengthwise(book["quad"])
+            lines = [self._between(a + (b - a) * across, d + (c - d) * across) for across in SPLIT_LINES]
+            traces = [t for line in self._traces(image, close_up(book["quad"], *image.size), lines) for t in line]
+            halves = two_spines(book["quad"], traces, [f["quad"] for f in found if f is not book])
+            final += [book | {"quad": half, "traced": True} for half in halves] if halves else [book]
+        return final
+
+    def _traces(self, image, tile, lines: list[list]) -> list[list[tuple[np.ndarray, float, float]]]:
+        """For each line of points in the photo, the outlines the tracer sees there: corners, fill and sureness."""
+        part, corner = image.crop(tile), np.array(tile[:2])
+        given = self.tracer_input(images=part, input_points=[[(np.array(line) - corner).tolist() for line in lines]],
+                                  return_tensors="pt", input_labels=[[[1] * len(PROMPT_POINTS)] * len(lines)]).to(self.device)
+        result = self.tracer(**given, multimask_output=True)
+        traces = []
+        for masks, sureness in zip(result.pred_masks[0].float().cpu().numpy(), result.iou_scores[0].float().cpu().numpy(),
+                                   strict=True):
+            seen = []
+            for mask, sure in zip(masks, sureness, strict=True):
+                if fitted := fit_corners(mask > 0):
+                    quad = fitted[0] * [part.width / mask.shape[1], part.height / mask.shape[0]] + corner
+                    if not cut_off(quad, tile, *image.size):
+                        seen.append((quad, fitted[1], float(sure)))
+            traces.append(seen)
+        return traces
+
     def _trace(self, image, books: list[dict]) -> None:
         by_tile: dict[tuple, list[dict]] = {}
         for book in books:
             by_tile.setdefault(book["tile"], []).append(book)
         for tile, group in by_tile.items():
-            part = image.crop(tile)
-            points = [[self._along(book["quad"] - np.array(tile[:2]), f) for f in PROMPT_POINTS] for book in group]
-            given = self.tracer_input(images=part, input_points=[points], return_tensors="pt",
-                                      input_labels=[[[1] * len(PROMPT_POINTS)] * len(points)]).to(self.device)
-            result = self.tracer(**given, multimask_output=True)
-            for book, masks in zip(group, result.pred_masks[0].float().cpu().numpy(), strict=True):
-                best = 0.0
-                rough = book["quad"]
-                for mask in masks:
-                    fitted = fit_corners(mask > 0)
-                    if not fitted or fitted[1] < MIN_TRACED_FILL:
-                        continue
-                    quad = fitted[0] * [part.width / mask.shape[1], part.height / mask.shape[0]] + tile[:2]
-                    if cut_off(quad, tile, *image.size):
-                        continue
+            traces = self._traces(image, tile, [self._along(book["quad"]) for book in group])
+            for book, seen in zip(group, traces, strict=True):
+                best, rough = 0.0, book["quad"]
+                for quad, fill, _ in seen:
                     agreement = overlap(quad, rough)
-                    if agreement > MIN_TRACE_AGREEMENT and agreement * fitted[1] > best:
-                        best = agreement * fitted[1]
+                    if fill >= MIN_TRACED_FILL and agreement > MIN_TRACE_AGREEMENT and agreement * fill > best:
+                        best = agreement * fill
                         book.update(quad=quad, traced=True)
 
-    @staticmethod
-    def _along(quad, fraction: float) -> list[float]:
-        """A point on the line down the middle of a spine."""
+    @classmethod
+    def _along(cls, quad) -> list[np.ndarray]:
+        """Points on the line down the middle of a spine."""
         a, b, c, d = lengthwise(quad)
-        start, end = (a + b) / 2, (c + d) / 2
-        return (start + (end - start) * fraction).tolist()
+        return cls._between((a + b) / 2, (c + d) / 2)
+
+    @staticmethod
+    def _between(start, end) -> list[np.ndarray]:
+        return [start + (end - start) * f for f in PROMPT_POINTS]

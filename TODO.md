@@ -18,7 +18,9 @@ The milestones are in [SPEC.md](SPEC.md). This list is for smaller things found 
 - [ ] Missed links where one photo shows only the tops of the books and the other only their feet
 - [ ] Look-alike thin spines are sometimes paired with the book next door in overlapping photos
 - [/] Two thin books are sometimes outlined as one
-- [ ] Two books are still outlined as one if neither is found by itself
+- [/] Two books are still outlined as one if neither is found by itself
+- [ ] A book lying on its side is sometimes split from its own cover, page edges or shadow, which adds an empty strip
+- [ ] Two books are still outlined as one if one is mostly hidden or cut off by the edge of the outline
 - [ ] Places with the same rough name share one type, and cannot be told apart without coordinates
 - [ ] Look magazines up in a catalogue of periodicals (Open Library lists only books)
 - [ ] The better model sometimes makes up a famous book for a spine nobody can read. Caught only if the first model read no title
