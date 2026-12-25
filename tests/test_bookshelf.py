@@ -22,6 +22,7 @@ from bookshelf.openlibrary import (
     OpenLibrary,
     is_publisher,
     merged,
+    save_as_read,
     save_work,
     similarity,
     support,
@@ -483,6 +484,21 @@ def test_scores_need_the_right_author_but_forgive_misreadings():
     assert score("Beautiful Code", "Oram & Wilson", "Beautiful Code", "Andy Oram", "Greg Wilson") > 0.95
     assert score("Executive Power", "Tom Clancy", "Executive Orders", "Tom Clancy") < 0.8
     assert 0.8 < score("The Origins of Efficiency", "Brian Potter", "The Origins of Efficiency") < 0.9
+
+
+def test_a_catalogue_spelling_replaces_a_misread_author_but_not_another_writer(tmp_path):
+    con = db.Database(tmp_path / "test.sqlite")
+    db.initialise(con, "Tester")
+    read = save_as_read(con, "DEEP WATER", "Margaret Wintorborne")
+    another = save_work(con, {"key": "/works/OL2W", "title": "Deep Water", "author_name": ["Margaret Foster"]})
+    assert another != read == save_as_read(con, "DEEP WATER", "Margaret Wintorborne")
+    con.execute("DELETE FROM work WHERE id = ?", (another,))
+    assert save_work(con, {"key": "/works/OL1W", "title": "Deep Water", "author_name": ["Margaret Winterbourne"]}) == read
+    work = con.execute("SELECT title, authors, external_id FROM work WHERE id = ?", (read,)).fetchone()
+    assert tuple(work) == ("Deep Water", "Margaret Winterbourne", "/works/OL1W")
+    assert save_as_read(con, "DEEP WATER", "Margaret Wintorborne") == read
+    short = save_as_read(con, "DEEP LAKE", "Adam Pots")
+    assert save_work(con, {"key": "/works/OL4W", "title": "Deep Lake", "author_name": ["Adam Pott"]}) == short
 
 
 def test_formats_and_records_without_an_author_join_the_same_work():

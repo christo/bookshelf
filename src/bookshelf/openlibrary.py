@@ -361,14 +361,41 @@ class OpenLibrary(Catalogue):
         return ({"key": works[0]["key"], "title": edition["title"]}, edition) if works else None
 
 
+def fits_author(read: str, authors: str) -> bool:
+    """Whether what was read from a spine is, roughly, the name or just the surname of any catalogue author."""
+    names = [name for name in authors.split(", ") if words_of(name)]
+    return any(name_score(read, name) >= SAME_WORD
+               or any(fuzz.ratio(words_of(name)[-1], seen) / 100 >= SAME_WORD for seen in words_of(read)) for name in names)
+
+
 def save_work(con, doc: dict) -> int:
-    """Return the work's id, reusing an equivalent work already stored under another record."""
-    for row in con.execute("SELECT id, title, authors FROM work WHERE title = ? COLLATE NOCASE", (doc["title"],)):
-        if same_work(doc["title"], authors_of(doc), row["title"], row["authors"]):
-            return row["id"]
-    con.execute("INSERT OR IGNORE INTO work (title, authors, first_year, external_id) VALUES (?, ?, ?, ?)",
-                (doc["title"], authors_of(doc), doc.get("first_publish_year"), doc["key"]))
-    return con.execute("SELECT id FROM work WHERE external_id = ?", (doc["key"],)).fetchone()["id"]
+    """Return the work's id, reusing an equivalent work already stored under another record.
+    A catalogue's spelling replaces what was only read from a spine. The reading itself stays in the evidence."""
+    title, authors, key = doc["title"], authors_of(doc), doc["key"]
+    values = title, authors, doc.get("first_publish_year"), key
+
+    def stored():
+        return con.execute("SELECT id FROM work WHERE external_id = ?", (key,)).fetchone()
+    if known := stored():
+        return known["id"]
+
+    def as_read(external_id):
+        return (external_id or "").startswith(AS_READ)
+
+    def same(row):
+        if as_read(row["external_id"]) == as_read(key):
+            return same_work(title, authors, row["title"], row["authors"])
+        return fits_author(row["authors"], authors) if as_read(row["external_id"]) else fits_author(authors, row["authors"])
+    equal = [row for row in con.execute("SELECT * FROM work WHERE title = ? COLLATE NOCASE", (title,)) if same(row)]
+    if equal:
+        best = min(equal, key=lambda row: as_read(row["external_id"]))
+        if as_read(best["external_id"]) and not as_read(key):
+            # Lookups run side by side, so another may have just stored this record.
+            con.execute("UPDATE OR IGNORE work SET title = ?, authors = ?, first_year = ?, external_id = ? WHERE id = ?",
+                        (*values, best["id"]))
+        return best["id"]
+    con.execute("INSERT OR IGNORE INTO work (title, authors, first_year, external_id) VALUES (?, ?, ?, ?)", values)
+    return stored()["id"]
 
 
 def save_as_read(con, title: str, author: str) -> int:
